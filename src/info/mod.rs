@@ -9,8 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 use sysinfo::{
-    Components, CpuRefreshKind, Disks, InterfaceOperationalState, MemoryRefreshKind, Networks,
-    ProcessRefreshKind, RefreshKind, System, UpdateKind, Users,
+    Components, CpuRefreshKind, DiskRefreshKind, Disks, InterfaceOperationalState,
+    MemoryRefreshKind, Networks, ProcessRefreshKind, RefreshKind, System, UpdateKind, Users,
 };
 use tokio::sync::mpsc;
 
@@ -293,6 +293,13 @@ fn wait_until_drawn(since: u64) -> bool {
     result.timed_out()
 }
 
+/// Processor time of this thread
+fn worked() -> Duration {
+    rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime)
+        .try_into()
+        .unwrap_or_default()
+}
+
 /// The numbers that are cheap to get
 struct Meters {
     sys: System,
@@ -315,6 +322,7 @@ impl Meters {
 
     fn sample(&mut self, platform: &mut Box<dyn Platform>, processes: bool) -> GraphItem {
         let time = Instant::now();
+        let start = worked();
         self.sys.refresh_specifics(
             RefreshKind::nothing()
                 .with_cpu(CpuRefreshKind::nothing().with_cpu_usage().with_frequency())
@@ -323,9 +331,26 @@ impl Meters {
         if platform.needs_components() {
             self.components.refresh(true);
         }
-        self.disks.refresh(true);
+        let system = worked();
+        // How full they are changes slowly
+        self.disks.refresh_specifics(
+            true,
+            if processes {
+                DiskRefreshKind::everything()
+            } else {
+                DiskRefreshKind::nothing().with_io_usage()
+            },
+        );
         self.networks.refresh(true);
+        let disks = worked();
         platform.refresh(processes, &self.components);
+        log::debug!(
+            "work for the meters: system {:?}, disks and networks {:?}, graphics and device {:?}{}",
+            system - start,
+            disks - system,
+            worked() - disks,
+            if processes { " with all programs" } else { "" }
+        );
         let elapsed = self.last.replace(time).map(|x| time - x);
         GraphItem::new(
             time,
@@ -354,11 +379,14 @@ impl Programs {
         gpus: &[GpuItem],
     ) -> Option<(Vec<ProcessItem>, Vec<ProcessItem>)> {
         let time = Instant::now();
+        let start = worked();
         self.sys.refresh_specifics(
             RefreshKind::nothing()
                 .with_cpu(CpuRefreshKind::nothing().with_cpu_usage())
                 .with_processes(
                     ProcessRefreshKind::nothing()
+                        // They would all be read, and thrown away below. A process counts for its threads.
+                        .without_tasks()
                         .with_cmd(UpdateKind::OnlyIfNotSet)
                         .with_cpu()
                         .with_disk_usage()
@@ -367,6 +395,7 @@ impl Programs {
                         .with_user(UpdateKind::OnlyIfNotSet),
                 ),
         );
+        let read = worked();
         let refresh = self.last.replace(time).map(|x| time - x)?;
 
         let processes = self.sys.processes();
@@ -407,6 +436,12 @@ impl Programs {
         for app in &mut app_items {
             app.generate_strings();
         }
+        log::debug!(
+            "work for {} programs: read {:?}, grouped {:?}",
+            process_items.len(),
+            read - start,
+            worked() - read
+        );
         Some((app_items, process_items))
     }
 }

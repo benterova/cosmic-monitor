@@ -31,7 +31,7 @@ rust-embed = "8"
 
 [target.'cfg(unix)'.dependencies]
 freedesktop-desktop-entry = { version = "0.8" }
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["process", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pciid-parser = "0.8"
