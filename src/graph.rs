@@ -22,6 +22,7 @@ pub enum ProcGraphKind {
 #[derive(Clone, Copy, Debug)]
 pub enum GraphKind<'a> {
     Cpu(ProcGraphKind),
+    Battery,
     Memory,
     Swap,
     Gpu(GpuId, ProcGraphKind),
@@ -52,7 +53,9 @@ impl<'a> GraphKind<'a> {
                     format!("{:.0} MHz", value)
                 }
             }
-            GraphKind::Cpu(ProcGraphKind::Power) | GraphKind::Gpu(_, ProcGraphKind::Power) => {
+            GraphKind::Battery
+            | GraphKind::Cpu(ProcGraphKind::Power)
+            | GraphKind::Gpu(_, ProcGraphKind::Power) => {
                 format!("{:.0} W", value)
             }
             GraphKind::Cpu(ProcGraphKind::Temperature)
@@ -141,7 +144,13 @@ impl<'a> canvas::Program<Message, Theme, Renderer> for Graph<'a> {
                 for graph_item in self.history.iter() {
                     max = graph_item.value(self.kind).max(max);
                 }
-                10.0f32.powf(max.log10().ceil().max(2.0) as f32)
+                // A tablet takes a few watts
+                let least = if matches!(self.kind, GraphKind::Battery) {
+                    1.0
+                } else {
+                    2.0
+                };
+                10.0f32.powf(max.log10().ceil().max(least))
             }
         };
 
@@ -299,5 +308,24 @@ impl<'a> canvas::Program<Message, Theme, Renderer> for Graph<'a> {
         );
 
         vec![frame.into_geometry()]
+    }
+}
+
+/// An empty picture that every page has, to know when the window is drawn
+pub struct DrawnMark;
+
+impl canvas::Program<Message, Theme, Renderer> for DrawnMark {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        _renderer: &Renderer,
+        _theme: &Theme,
+        _bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        crate::info::window_was_drawn();
+        Vec::new()
     }
 }

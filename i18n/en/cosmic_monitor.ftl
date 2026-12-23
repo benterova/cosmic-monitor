@@ -1,5 +1,5 @@
-app-name = COSMIC System Monitor
-comment = System monitor for the COSMIC desktop
+app-name = System Monitor
+comment = System monitor
 keywords = Monitor;System;Process;CPU;Memory;Network;History;Usage;
 see-all-applications = See all applications
 see-all-processes = See all processes
@@ -17,6 +17,10 @@ network = Network
 ## Dashboard
 details = Details
 gpu-vram = GPU VRAM
+battery = Battery
+battery-graph = Power
+battery-in = {$watts} W charging
+battery-out = {$watts} W used
 
 ## Processes
 app = App
@@ -108,4 +112,4 @@ quit-body = Do you want to end "{$name}"?
 
 ## View
 menu-settings = Settings...
-menu-about = About COSMIC Monitor...
+menu-about = About Monitor...

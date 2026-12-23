@@ -1,6 +1,6 @@
 quit-app-title = Thoát "{ $name }"?
-menu-about = Giới thiệu về Trình giám sát COSMIC...
-app-name = Trình giám sát hệ thống COSMIC
+menu-about = Giới thiệu về Trình giám sát ...
+app-name = Trình giám sát hệ thống 
 comment = Trình giám sát hệ thống COSMIC
 keywords = Giám sát;Hệ thống;Tiến trình;CPU;Bộ nhớ;Mạng;Lịch sử;Mức sử dụng;
 see-all-applications = Xem tất cả ứng dụng

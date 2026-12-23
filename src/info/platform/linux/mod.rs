@@ -7,12 +7,14 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock, RwLock},
     time::{Duration, Instant},
 };
 use sysinfo::{Components, Disk, Pid, Process, System};
 
-use crate::info::{AppEntry, DiskItem, GpuId, GpuItem, GpuState, Platform};
+use crate::info::{
+    AppEntry, BatteryItem, DiskItem, GpuId, GpuItem, GpuState, Platform, device::Device,
+};
 
 use fdinfo::FdInfo;
 mod fdinfo;
@@ -60,6 +62,44 @@ fn resolve_to_physical(name: &str) -> Option<PathBuf> {
     }
 
     physical
+}
+
+/// What the device tree calls the graphics, "Adreno 619" for "qcom,adreno-619.0"
+fn chip_gpu_name() -> String {
+    let name = fs::read_dir("/sys/bus/platform/devices")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|x| fs::read_to_string(x.path().join("of_node/compatible")).ok())
+        .find_map(|x| gpu_name_from(&x));
+    name.unwrap_or_else(|| "GPU".to_string())
+}
+
+fn gpu_name_from(compatible: &str) -> Option<String> {
+    compatible.split('\0').find_map(|x| {
+        let (_vendor, model) = x.split_once(',')?;
+        if let Some(number) = model.strip_prefix("adreno-") {
+            let number = number.split('.').next()?;
+            return number.parse::<u32>().ok().map(|x| format!("Adreno {x}"));
+        }
+        let number = model.strip_prefix("mali-")?;
+        Some(format!("Mali {number}"))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn names_graphics_in_the_chip() {
+    let name = |x| gpu_name_from(x);
+    assert_eq!(
+        name("qcom,adreno-619.0\0qcom,adreno\0").as_deref(),
+        Some("Adreno 619")
+    );
+    assert_eq!(
+        name("mediatek,mt8183-mali\0arm,mali-bifrost\0").as_deref(),
+        Some("Mali bifrost")
+    );
+    assert_eq!(name("qcom,sm6375-ufshc\0"), None);
 }
 
 struct LinuxProcess {
@@ -124,13 +164,31 @@ impl LinuxProcess {
 
 pub struct LinuxPlatform {
     amdgpu_ids: HashMap<(u16, u8), String>,
+    /// The application of a process does not change, and finding it reads a file for each of its parents
+    apps: RwLock<HashMap<(Pid, u64), Option<Arc<AppEntry>>>>,
+    device: Device,
+    gpu_names: HashMap<c_uint, String>,
     app_entries: Vec<Arc<AppEntry>>,
     gpu_energies: HashMap<GpuId, (Instant, u64)>,
     gpu_items: Vec<GpuItem>,
     nvml: Box<dyn Platform>,
-    pci_db: pciid_parser::Database,
+    /// Read when there is something to look up in it, since it takes a while
+    pci_db: OnceLock<pciid_parser::Database>,
     processes: HashMap<Pid, LinuxProcess>,
     version: u64,
+}
+
+fn read_pci_ids() -> pciid_parser::Database {
+    match pciid_parser::Database::read() {
+        Ok(db) => db,
+        Err(err) => {
+            log::warn!("failed to read PCI ID database: {}", err);
+            pciid_parser::Database {
+                vendors: HashMap::new(),
+                classes: HashMap::new(),
+            }
+        }
+    }
 }
 
 impl LinuxPlatform {
@@ -189,19 +247,11 @@ impl LinuxPlatform {
             _ => a.name.cmp(&b.name),
         });
 
-        let pci_db = match pciid_parser::Database::read() {
-            Ok(db) => db,
-            Err(err) => {
-                log::warn!("failed to read PCI ID database: {}", err);
-                pciid_parser::Database {
-                    vendors: HashMap::new(),
-                    classes: HashMap::new(),
-                }
-            }
-        };
-
         Self {
             amdgpu_ids,
+            apps: RwLock::default(),
+            device: Device::new(),
+            gpu_names: HashMap::new(),
             app_entries,
             gpu_energies: HashMap::new(),
             gpu_items: Vec::new(),
@@ -209,7 +259,7 @@ impl LinuxPlatform {
             nvml: Box::new(super::nvml::NvmlPlatform::new()),
             #[cfg(not(feature = "nvml"))]
             nvml: Box::new(super::FallbackPlatform),
-            pci_db,
+            pci_db: OnceLock::new(),
             processes: HashMap::new(),
             version: 0,
         }
@@ -297,9 +347,15 @@ impl Platform for LinuxPlatform {
                 }
             }
             self.processes.retain(|_k, v| v.version == self.version);
+            let processes = &self.processes;
+            self.apps
+                .write()
+                .unwrap()
+                .retain(|k, _| processes.contains_key(&k.0));
         }
 
         self.gpu_items.clear();
+        let mut in_chip = None;
         if let Ok(entries) = fs::read_dir("/sys/class/drm") {
             for entry_res in entries {
                 let Ok(entry) = entry_res else { continue };
@@ -339,7 +395,11 @@ impl Platform for LinuxPlatform {
                             return Ok(name.to_string());
                         }
                     }
-                    if let Some(vendor) = self.pci_db.vendors.get(&vendor_id)
+                    if let Some(vendor) = self
+                        .pci_db
+                        .get_or_init(read_pci_ids)
+                        .vendors
+                        .get(&vendor_id)
                         && let Some(device) = vendor.devices.get(&device_id)
                     {
                         Ok(format!(
@@ -357,12 +417,20 @@ impl Platform for LinuxPlatform {
                     }
                 };
 
-                //TODO: only update name when GPUs change
-                let name = match name_from_pci_ids() {
-                    Ok(ok) => ok,
-                    Err(err) => {
-                        log::warn!("failed to get name from PCI ID database: {}", err);
-                        format!("Unknown GPU {}", id)
+                let is_pci = matches!(id_opt, Some(GpuId::Pci { .. }));
+                let name = match self.gpu_names.get(&id) {
+                    Some(name) => name.clone(),
+                    None => {
+                        let name = if is_pci {
+                            name_from_pci_ids().unwrap_or_else(|err| {
+                                log::warn!("failed to get name from PCI ID database: {}", err);
+                                format!("Unknown GPU {}", id)
+                            })
+                        } else {
+                            chip_gpu_name()
+                        };
+                        self.gpu_names.insert(id, name.clone());
+                        name
                     }
                 };
 
@@ -486,6 +554,15 @@ impl Platform for LinuxPlatform {
                     }
                 }
 
+                // Graphics that are part of the chip
+                if !is_pci && self.device.has_gpu() {
+                    gpu_item.frequency = self.device.gpu_frequency();
+                    gpu_item.usage = self.device.gpu_usage();
+                    gpu_item.temp = self.device.gpu_temp();
+                    // Something was there to ask, so a rest is 0 % and not unknown
+                    in_chip = gpu_item.usage.is_none().then_some(gpu_item.id);
+                }
+
                 self.gpu_items.push(gpu_item)
             }
         }
@@ -513,6 +590,9 @@ impl Platform for LinuxPlatform {
             let calc_usage = gpu_item.usage.is_none();
             let calc_vram = gpu_item.vram_used.is_none();
             if calc_usage || calc_vram {
+                if in_chip == Some(gpu_item.id) {
+                    gpu_item.usage = Some(0.0);
+                }
                 for (_pid, process) in self.processes.iter() {
                     if let Some(usage) = process.gpu_usages.get(&gpu_item.id) {
                         if calc_usage {
@@ -534,11 +614,48 @@ impl Platform for LinuxPlatform {
         item
     }
 
+    fn needs_components(&self) -> bool {
+        // The device knows which of its sensors matter
+        self.device.cpu_temp().is_none()
+    }
+
+    fn battery(&self) -> Option<BatteryItem> {
+        self.device.battery()
+    }
+
+    fn cpu_temp(&self) -> Option<f32> {
+        self.device.cpu_temp()
+    }
+
     fn gpus(&self) -> Vec<GpuItem> {
         self.gpu_items.clone()
     }
 
-    fn process_app<'a>(&self, mut process: &'a Process, sys: &'a System) -> Option<Arc<AppEntry>> {
+    fn process_app(&self, process: &Process, sys: &System) -> Option<Arc<AppEntry>> {
+        let key = (process.pid(), process.start_time());
+        // A process that just started may still become another program
+        if process.run_time() < 10 {
+            return self.find_app(process, sys);
+        }
+        if let Some(app) = self.apps.read().unwrap().get(&key) {
+            return app.clone();
+        }
+        let app = self.find_app(process, sys);
+        self.apps.write().unwrap().insert(key, app.clone());
+        app
+    }
+
+    fn process_gpu_usage(&self, pid: Pid) -> HashMap<GpuId, (f32, u64)> {
+        if let Some(process) = self.processes.get(&pid) {
+            process.gpu_usages.clone()
+        } else {
+            HashMap::new()
+        }
+    }
+}
+
+impl LinuxPlatform {
+    fn find_app<'a>(&self, mut process: &'a Process, sys: &'a System) -> Option<Arc<AppEntry>> {
         // This loops to look for any parent processes that have an associated app, as well
         //TODO: maximum depth for parent app search?
         loop {
@@ -570,14 +687,6 @@ impl Platform for LinuxPlatform {
             }
             let parent = process.parent()?;
             process = sys.process(parent)?;
-        }
-    }
-
-    fn process_gpu_usage(&self, pid: Pid) -> HashMap<GpuId, (f32, u64)> {
-        if let Some(process) = self.processes.get(&pid) {
-            process.gpu_usages.clone()
-        } else {
-            HashMap::new()
         }
     }
 }

@@ -1,4 +1,4 @@
-app-name = Vixilante do Sistema de COSMIC
+app-name = Vixilante do Sistema de 
 comment = Vixilante do sistema para o escritorio COSMIC
 keywords = Monitor; Sistema; Proceso; CPU; Memoria; Rede; Historial; Uso;
 see-all-applications = Ver todas as aplicacións

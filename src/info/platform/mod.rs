@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use sysinfo::{Components, Disk, Pid, Process, System};
 
-use super::{AppEntry, DiskItem, GpuId, GpuItem};
+use super::{AppEntry, BatteryItem, DiskItem, GpuId, GpuItem};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -14,6 +14,19 @@ pub trait Platform: Send + Sync {
 
     fn disk_item(&self, disk: &Disk, refresh: Duration, _components: &Components) -> DiskItem {
         DiskItem::new(disk, refresh)
+    }
+
+    /// Whether the temperatures of all sensors are of use
+    fn needs_components(&self) -> bool {
+        true
+    }
+
+    fn battery(&self) -> Option<BatteryItem> {
+        None
+    }
+
+    fn cpu_temp(&self) -> Option<f32> {
+        None
     }
 
     fn gpus(&self) -> Vec<GpuItem> {

@@ -4,7 +4,7 @@ use cosmic::iced::{
 };
 use std::{
     collections::HashMap,
-    sync::{Arc, RwLock},
+    sync::{Condvar, LazyLock, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -24,6 +24,9 @@ pub use self::app::*;
 
 mod cpu;
 pub use self::cpu::*;
+
+pub mod device;
+pub use self::device::{BatteryItem, cpu_model};
 
 mod disk;
 pub use self::disk::*;
@@ -46,6 +49,9 @@ pub use self::process::*;
 #[derive(Clone, Debug)]
 pub struct GraphItem {
     pub time: Instant,
+    /// Whether there was an earlier sample to compare with. Without one there is no usage and no speed.
+    pub rates: bool,
+    pub battery: Option<BatteryItem>,
     pub cpus: Vec<CpuItem>,
     pub disks: Vec<DiskItem>,
     pub gpus: Vec<GpuItem>,
@@ -61,12 +67,18 @@ impl GraphItem {
         disks: &Disks,
         networks: &Networks,
         platform: &Box<dyn Platform>,
-        refresh: Duration,
+        refresh: Option<Duration>,
     ) -> Self {
+        // Bytes since the machine started are not a speed
+        let rates = refresh.is_some();
+        let refresh = refresh.unwrap_or(Duration::MAX);
         let cpus = sys.cpus();
+        let cpu_temp = platform.cpu_temp();
         let mut cpu_items = Vec::with_capacity(cpus.len());
         for cpu in cpus {
-            cpu_items.push(CpuItem::new(cpu, components));
+            let mut item = CpuItem::new(cpu, components);
+            item.temp = item.temp.or(cpu_temp);
+            cpu_items.push(item);
         }
 
         let disk_list = disks.list();
@@ -92,6 +104,8 @@ impl GraphItem {
 
         Self {
             time,
+            rates,
+            battery: platform.battery(),
             cpus: cpu_items,
             disks: disk_items,
             gpus: platform.gpus(),
@@ -152,6 +166,7 @@ impl GraphItem {
                 ProcGraphKind::Power => 0.0, //TODO: CPU POWER
                 ProcGraphKind::Temperature => self.max_cpu_temp().unwrap_or(0.0),
             },
+            GraphKind::Battery => self.battery.as_ref().and_then(|x| x.power).unwrap_or(0.0),
             GraphKind::Memory => 100.0 * (self.memory.used as f32) / (self.memory.total as f32),
             GraphKind::Swap => {
                 100.0 * (self.memory.swap_used as f32) / (self.memory.swap_total as f32)
@@ -234,173 +249,219 @@ impl GraphItem {
     }
 }
 
+/// How often to look: seldom enough on a tablet that the monitor is not what drains its battery
+fn intervals() -> (Duration, Duration) {
+    if cosmic::config::tablet_mode() {
+        (Duration::from_secs(2), Duration::from_secs(6))
+    } else {
+        (
+            sysinfo::MINIMUM_CPU_UPDATE_INTERVAL,
+            Duration::from_millis(3000),
+        )
+    }
+}
+
+/// The time between the first two samples, which are the least that speeds need
+const FIRST_INTERVAL: Duration = Duration::from_millis(300);
+
+/// Counts how often the window was drawn. The compositor does not ask a window that nobody sees to draw, so waiting
+/// for this number to change is what stops the work while the window is hidden.
+#[derive(Default)]
+struct Drawn {
+    count: Mutex<u64>,
+    changed: Condvar,
+}
+
+static DRAWN: LazyLock<Drawn> = LazyLock::new(Drawn::default);
+
+/// To be called whenever the window is drawn
+pub fn window_was_drawn() {
+    *DRAWN.count.lock().unwrap() += 1;
+    DRAWN.changed.notify_all();
+}
+
+/// Whether the wait took long, so that the numbers of before are old
+fn wait_until_drawn(since: u64) -> bool {
+    let count = DRAWN.count.lock().unwrap();
+    let (count, result) = DRAWN
+        .changed
+        .wait_timeout_while(count, Duration::from_secs(1), |x| *x == since)
+        .unwrap();
+    if result.timed_out() {
+        drop(DRAWN.changed.wait_while(count, |x| *x == since).unwrap());
+    }
+    result.timed_out()
+}
+
+/// The numbers that are cheap to get
+struct Meters {
+    sys: System,
+    components: Components,
+    disks: Disks,
+    networks: Networks,
+    last: Option<Instant>,
+}
+
+impl Meters {
+    fn new() -> Self {
+        Self {
+            sys: System::new(),
+            components: Components::new(),
+            disks: Disks::new(),
+            networks: Networks::new(),
+            last: None,
+        }
+    }
+
+    fn sample(&mut self, platform: &mut Box<dyn Platform>, processes: bool) -> GraphItem {
+        let time = Instant::now();
+        self.sys.refresh_specifics(
+            RefreshKind::nothing()
+                .with_cpu(CpuRefreshKind::nothing().with_cpu_usage().with_frequency())
+                .with_memory(MemoryRefreshKind::nothing().with_ram().with_swap()),
+        );
+        if platform.needs_components() {
+            self.components.refresh(true);
+        }
+        self.disks.refresh(true);
+        self.networks.refresh(true);
+        platform.refresh(processes, &self.components);
+        let elapsed = self.last.replace(time).map(|x| time - x);
+        GraphItem::new(
+            time,
+            &self.sys,
+            &self.components,
+            &self.disks,
+            &self.networks,
+            platform,
+            elapsed,
+        )
+    }
+}
+
+/// All programs, and the applications that they belong to
+struct Programs {
+    sys: System,
+    users: Users,
+    last: Option<Instant>,
+}
+
+impl Programs {
+    /// The first look gives nothing, since the use of the processor is a difference
+    fn sample(
+        &mut self,
+        platform: &Box<dyn Platform>,
+        gpus: &[GpuItem],
+    ) -> Option<(Vec<ProcessItem>, Vec<ProcessItem>)> {
+        let time = Instant::now();
+        self.sys.refresh_specifics(
+            RefreshKind::nothing()
+                .with_cpu(CpuRefreshKind::nothing().with_cpu_usage())
+                .with_processes(
+                    ProcessRefreshKind::nothing()
+                        .with_cmd(UpdateKind::OnlyIfNotSet)
+                        .with_cpu()
+                        .with_disk_usage()
+                        .with_exe(UpdateKind::OnlyIfNotSet)
+                        .with_memory()
+                        .with_user(UpdateKind::OnlyIfNotSet),
+                ),
+        );
+        let refresh = self.last.replace(time).map(|x| time - x)?;
+
+        let processes = self.sys.processes();
+        let mut apps = HashMap::new();
+        let mut process_items = Vec::with_capacity(processes.len());
+        for process in processes.values() {
+            // Do not show threads
+            if process.thread_kind().is_some() {
+                continue;
+            }
+            let item = ProcessItem::new(process, &self.sys, gpus, platform, &self.users, refresh);
+            if let Some(app) = &item.app {
+                let app_item = apps
+                    .entry((app.id.clone(), item.username.clone()))
+                    .or_insert_with(|| ProcessItem {
+                        app: Some(app.clone()),
+                        name: app.name.clone().unwrap_or_default(),
+                        username: item.username.clone(),
+                        ..ProcessItem::default()
+                    });
+                app_item.cpu_usage += item.cpu_usage;
+                app_item.disk_read += item.disk_read;
+                app_item.disk_write += item.disk_write;
+                app_item.disk_total += item.disk_total;
+                for (gpu_id, info) in item.gpu_usages.iter() {
+                    app_item
+                        .gpu_usages
+                        .entry(*gpu_id)
+                        .or_insert(ProcessGpuInfo::default())
+                        .add(info);
+                }
+                app_item.gpu_total.add(&item.gpu_total);
+                app_item.memory += item.memory;
+            }
+            process_items.push(item);
+        }
+        let mut app_items: Vec<_> = apps.into_values().collect();
+        for app in &mut app_items {
+            app.generate_strings();
+        }
+        Some((app_items, process_items))
+    }
+}
+
+/// What can be told at once, so that the window does not open empty
+pub fn first_sample() -> GraphItem {
+    let mut platform: Box<dyn Platform> = Box::new(FallbackPlatform);
+    Meters::new().sample(&mut platform, false)
+}
+
+fn work(tx: &mpsc::Sender<Message>) -> Result<(), mpsc::error::SendError<Message>> {
+    let mut platform = default_platform();
+    let mut meters = Meters::new();
+    // The programs' share of the graphics comes with the first sample, too
+    meters.sample(&mut platform, true);
+    let mut programs = Programs {
+        sys: System::new(),
+        users: Users::new_with_refreshed_list(),
+        last: None,
+    };
+    programs.sample(&platform, &[]);
+    thread::sleep(FIRST_INTERVAL);
+    let mut next_programs = Instant::now();
+    loop {
+        let (graph_interval, programs_interval) = intervals();
+        let since = *DRAWN.count.lock().unwrap();
+        let with_programs = Instant::now() >= next_programs;
+        let graph_item = meters.sample(&mut platform, with_programs);
+        if with_programs {
+            next_programs = Instant::now() + programs_interval;
+            let lists = programs.sample(&platform, &graph_item.gpus);
+            tx.blocking_send(Message::Snapshot(graph_item, lists))?;
+        } else {
+            tx.blocking_send(Message::Graph(graph_item))?;
+        }
+        thread::sleep(graph_interval);
+        if wait_until_drawn(since) {
+            // The average of the time in which the window was hidden would only confuse
+            meters.sample(&mut platform, true);
+            programs.sample(&platform, &[]);
+            thread::sleep(FIRST_INTERVAL);
+            next_programs = Instant::now();
+        }
+    }
+}
+
 pub fn worker() -> impl Stream<Item = Message> {
     stream::channel(16, async |mut output| {
         let (tx, mut rx) = mpsc::channel(1);
-
-        //TODO: configurable refresh times
-        let processes_refresh = Duration::from_millis(3000);
-        let graph_refresh = sysinfo::MINIMUM_CPU_UPDATE_INTERVAL;
-
-        let platform_lock = Arc::new(RwLock::new(default_platform()));
-
-        // Gather graph information
-        {
-            let platform_lock = platform_lock.clone();
-            let tx = tx.clone();
-            thread::spawn(move || {
-                // Ignore first samples so disk and network speeds are accurate
-                let mut ignore = 4;
-                let mut sys = System::new();
-                let mut components = Components::new();
-                let mut disks = Disks::new();
-                let mut networks = Networks::new();
-                loop {
-                    let time = Instant::now();
-                    sys.refresh_specifics(
-                        RefreshKind::nothing()
-                            .with_cpu(CpuRefreshKind::nothing().with_cpu_usage().with_frequency())
-                            .with_memory(MemoryRefreshKind::nothing().with_ram().with_swap()),
-                    );
-                    components.refresh(true);
-                    disks.refresh(true);
-                    networks.refresh(true);
-                    {
-                        let mut platform = platform_lock.write().unwrap();
-                        platform.refresh(false, &components);
-                    }
-
-                    if ignore > 0 {
-                        ignore -= 1;
-                    } else {
-                        let message = {
-                            let platform = platform_lock.read().unwrap();
-                            Message::Graph(GraphItem::new(
-                                time,
-                                &sys,
-                                &components,
-                                &disks,
-                                &networks,
-                                &platform,
-                                graph_refresh,
-                            ))
-                        };
-
-                        match tx.blocking_send(message) {
-                            Ok(()) => {}
-                            Err(_) => break,
-                        }
-                    }
-                    thread::sleep(graph_refresh);
-                }
-            });
-        }
-
-        // Gather snapshot information
-        thread::spawn(move || {
-            //TODO: refresh users periodically?
-            let users = Users::new_with_refreshed_list();
-            let mut sys = System::new();
-            let mut components = Components::new();
-            let mut disks = Disks::new();
-            let mut networks = Networks::new();
-            loop {
-                let time = Instant::now();
-                sys.refresh_specifics(
-                    RefreshKind::nothing()
-                        .with_cpu(CpuRefreshKind::nothing().with_cpu_usage().with_frequency())
-                        .with_memory(MemoryRefreshKind::nothing().with_ram().with_swap())
-                        .with_processes(
-                            ProcessRefreshKind::nothing()
-                                .with_cmd(UpdateKind::OnlyIfNotSet)
-                                .with_cpu()
-                                .with_disk_usage()
-                                .with_exe(UpdateKind::OnlyIfNotSet)
-                                .with_memory()
-                                .with_user(UpdateKind::OnlyIfNotSet),
-                        ),
-                );
-                components.refresh(true);
-                disks.refresh(true);
-                networks.refresh(true);
-                {
-                    let mut platform = platform_lock.write().unwrap();
-                    platform.refresh(true, &components);
-                }
-
-                let message = {
-                    let platform = platform_lock.read().unwrap();
-                    let graph_item = GraphItem::new(
-                        time,
-                        &sys,
-                        &components,
-                        &disks,
-                        &networks,
-                        &platform,
-                        processes_refresh,
-                    );
-
-                    let processes = sys.processes();
-                    let mut apps = HashMap::new();
-                    let mut process_items = Vec::with_capacity(processes.len());
-                    for (_pid, process) in processes.iter() {
-                        // Do not show threads
-                        if process.thread_kind().is_some() {
-                            continue;
-                        }
-                        let item = ProcessItem::new(
-                            process,
-                            &sys,
-                            &graph_item.gpus,
-                            &platform,
-                            &users,
-                            processes_refresh,
-                        );
-                        if let Some(app) = &item.app {
-                            let app_item = apps
-                                .entry((app.id.clone(), item.username.clone()))
-                                .or_insert_with(|| {
-                                    let mut app_item = ProcessItem::default();
-                                    app_item.app = Some(app.clone());
-                                    app_item.name = app.name.clone().unwrap_or_default();
-                                    app_item.username = item.username.clone();
-                                    app_item
-                                });
-                            app_item.cpu_usage += item.cpu_usage;
-                            app_item.disk_read += item.disk_read;
-                            app_item.disk_write += item.disk_write;
-                            app_item.disk_total += item.disk_total;
-                            for (gpu_id, info) in item.gpu_usages.iter() {
-                                app_item
-                                    .gpu_usages
-                                    .entry(*gpu_id)
-                                    .or_insert(ProcessGpuInfo::default())
-                                    .add(info);
-                            }
-                            app_item.gpu_total.add(&item.gpu_total);
-                            app_item.memory += item.memory;
-                        }
-                        process_items.push(item);
-                    }
-                    let mut app_items = Vec::with_capacity(apps.len());
-                    for ((_id, _user), mut app) in apps {
-                        app.generate_strings();
-                        app_items.push(app);
-                    }
-                    Message::Snapshot(graph_item, app_items, process_items)
-                };
-
-                match tx.blocking_send(message) {
-                    Ok(()) => {}
-                    Err(_) => break,
-                }
-
-                thread::sleep(processes_refresh);
-            }
-        });
-
+        // It ends when the window does
+        thread::spawn(move || drop(work(&tx)));
         while let Some(msg) = rx.recv().await {
-            output.send(msg).await.unwrap();
+            if output.send(msg).await.is_err() {
+                break;
+            }
         }
     })
 }

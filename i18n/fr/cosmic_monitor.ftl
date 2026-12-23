@@ -1,4 +1,4 @@
-app-name = Moniteur système COSMIC
+app-name = Moniteur système 
 comment = Moniteur système pour le bureau COSMIC
 keywords = Surveillance ;Système ;Processus ;Processeur ;Mémoire ;Réseau ;Historique ;Utilisation ;
 see-all-applications = Afficher toutes les applications
@@ -60,7 +60,7 @@ quit = Quitter
 quit-title = Arrêter le processus ?
 quit-body = Voulez-vous mettre fin à « { $name } » ?
 menu-settings = Paramètres...
-menu-about = À propos du Moniteur COSMIC...
+menu-about = À propos du Moniteur ...
 gpu-suspended-title = Suspendu
 gpu-suspended-description = La surveillance est désactivée tant que le GPU est suspendu.
 power = Puissance

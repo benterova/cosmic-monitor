@@ -1,4 +1,4 @@
-menu-about = O aplikaci Sledování systému COSMIC...
+menu-about = O aplikaci Sledování systému ...
 quit-body = Chcete ukončit proces „{ $name }“?
 quit-title = Ukončit proces?
 quit = Ukončit
@@ -36,7 +36,7 @@ vram = Videopaměť
 all-disks = Všechny disky
 reading = Čtení
 writing = Zápis
-app-name = Sledování systému COSMIC
+app-name = Sledování systému 
 comment = Sledování systému pro prostředí COSMIC
 keywords = Sledovat;Monitorovat;Systém;Správce;Úloha;Proces;CPU;Procesor;GPU;Grafika;RAM;Paměť;Disk;Síť;Historie;Využití;Zdroje;Prostředky;Výkon;
 see-all-applications = Zobrazit všechny aplikace

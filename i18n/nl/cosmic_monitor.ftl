@@ -1,4 +1,4 @@
-app-name = COSMIC Systeemmonitor
+app-name = Systeemmonitor
 comment = Systeemmonitor voor COSMIC desktop
 keywords = Systeemmonitor;Systeem;Monitor;Taakbeheer;Proces;Processor;CPU;Geheugen;Werkgeheugen;Netwerk;Geschiedenis;Gebruik;
 see-all-applications = Bekijk alle toepassingen
@@ -64,7 +64,7 @@ quit = Beëindigen
 quit-title = Dit proces beëindigen?
 quit-body = Wilt u “{ $name }” beëindigen?
 menu-settings = Instellingen…
-menu-about = Over COSMIC Systeemmonitor…
+menu-about = Over Systeemmonitor…
 disk-read = Leessnelheid
 disk-write = Schrijfsnelheid
 power = Energieverbruik

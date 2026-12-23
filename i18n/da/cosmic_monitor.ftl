@@ -1,4 +1,4 @@
-app-name = COSMIC-systemovervågning
+app-name = -systemovervågning
 comment = Systemovervågning til COSMIC-skrivebordet
 keywords = Overvågning;System;Proces;CPU;Hukommelse;Netværk;Historik;Forbrug;
 see-all-applications = Se alle programmer

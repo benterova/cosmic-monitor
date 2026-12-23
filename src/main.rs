@@ -5,12 +5,14 @@ use clap_lex::RawArgs;
 use cosmic::{
     Application, ApplicationExt, Element,
     app::{Core, Settings, Task, context_drawer},
+    config::{TOUCH_TARGET, tablet_mode, touch_size},
     cosmic_config::{self, CosmicConfigEntry},
     cosmic_theme, executor,
     iced::{
         self, Alignment, Border, Event, Length, Limits, Size, Subscription,
         core::text::{Ellipsize, EllipsizeHeightLimit, Shaping},
         event,
+        keyboard::{Key, Modifiers, key::Named},
         widget::{
             operation::AbsoluteOffset,
             scrollable::{Direction, Scrollbar, Viewport, scroll_to},
@@ -41,10 +43,10 @@ use sysinfo::Pid;
 use config::{AppTheme, CONFIG_VERSION, Config};
 mod config;
 
-use graph::{Graph, GraphKind};
+use graph::{DrawnMark, Graph, GraphKind};
 mod graph;
 
-use info::{GpuId, GpuState, GraphItem, ProcessCategory, ProcessItem};
+use info::{Columns, GpuId, GpuState, GraphItem, ProcessCategory, ProcessItem};
 mod info;
 
 mod localize;
@@ -54,11 +56,32 @@ use menu::menu_bar;
 use crate::graph::ProcGraphKind;
 mod menu;
 
-const CARD_DATA_HEIGHT: f32 = 62.0;
-const SMALL_GRAPH_HEIGHT: f32 = 207.0;
+/// Two rows of tags
+fn card_data_height() -> f32 {
+    touch_size(62.0, 2.0 * TOUCH_TARGET + 4.0)
+}
+
+fn small_graph_height() -> f32 {
+    touch_size(207.0, 253.0)
+}
+
 const LARGE_GRAPH_HEIGHT: f32 = 300.0;
 const MIN_GRAPH_WIDTH: f32 = 640.0;
 const MIN_PROCESSES_WIDTH: f32 = 720.0;
+
+/// A finger needs more than a mouse
+fn row_height() -> f32 {
+    touch_size(40.0, 48.0)
+}
+
+/// Buttons keep the size of their style for a mouse
+fn button_height() -> Length {
+    if tablet_mode() {
+        Length::Fixed(TOUCH_TARGET)
+    } else {
+        Length::Shrink
+    }
+}
 
 #[rustfmt::skip]
 fn main() -> Result<(), Box<dyn Error>> {
@@ -160,9 +183,15 @@ fn table_header(
             .align_x(category.data_align())
             .align_y(Alignment::Center)
             .padding([0, 8])
-            .height(Length::Fixed(40.0))
+            .height(Length::Fixed(row_height()))
             .width(category.width());
-        if sortable {
+        if sortable && tablet_mode() {
+            header = header.push(flat_button(
+                container,
+                category.width(),
+                Message::ProcessSort(category),
+            ));
+        } else if sortable {
             header =
                 header.push(widget::mouse_area(container).on_press(Message::ProcessSort(category)));
         } else {
@@ -201,7 +230,7 @@ fn table_row<'a>(
                 .align_x(category.data_align())
                 .align_y(Alignment::Center)
                 .padding([0, 8])
-                .height(Length::Fixed(40.0))
+                .height(Length::Fixed(row_height()))
                 .width(category.width()),
         );
     }
@@ -221,8 +250,42 @@ fn table_row<'a>(
             }
         });
     }
+    // A mouse selects at once, a finger may be about to scroll
+    if tablet_mode() {
+        return flat_button(container, Length::Fill, Message::Select(item_selected));
+    }
     widget::mouse_area(container)
         .on_press(Message::Select(item_selected))
+        .into()
+}
+
+/// Something in a table that shows when a finger is on it
+fn flat_button<'a>(
+    content: impl Into<Element<'a, Message>>,
+    width: Length,
+    message: Message,
+) -> Element<'a, Message> {
+    let style = |theme: &cosmic::Theme, pressed: bool| {
+        let cosmic = theme.cosmic();
+        let mut style = widget::button::Style::new();
+        style.border_radius = cosmic.corner_radii.radius_xs.into();
+        if pressed {
+            style.background = Some(iced::Background::Color(
+                cosmic.background(false).component.pressed.into(),
+            ));
+        }
+        style
+    };
+    widget::button::custom(content)
+        .padding(0)
+        .width(width)
+        .class(theme::Button::Custom {
+            active: Box::new(move |_, theme| style(theme, false)),
+            disabled: Box::new(move |theme| style(theme, false)),
+            hovered: Box::new(move |_, theme| style(theme, false)),
+            pressed: Box::new(move |_, theme| style(theme, true)),
+        })
+        .on_press(message)
         .into()
 }
 
@@ -283,6 +346,7 @@ pub enum Message {
     DialogOpen(DialogKind),
     GpuGraph(GpuId, ProcGraphKind),
     GpuSelect(usize),
+    Back,
     Graph(GraphItem),
     LaunchUrl(String),
     NavPage(NavPage),
@@ -294,7 +358,7 @@ pub enum Message {
     SeeAllProcesses(bool, ProcessCategory, bool),
     Select(Option<SelectedItem>),
     Size(window::Id, Size),
-    Snapshot(GraphItem, Vec<ProcessItem>, Vec<ProcessItem>),
+    Snapshot(GraphItem, Option<(Vec<ProcessItem>, Vec<ProcessItem>)>),
     Surface(surface::Action<Message>),
     SystemThemeChange,
     ToggleContextPage(ContextPage),
@@ -439,6 +503,27 @@ impl App {
         }
     }
 
+    fn push_history(&mut self, graph_item: GraphItem) {
+        if !graph_item.rates {
+            return;
+        }
+        self.graph_history.push_back(graph_item);
+        let now = Instant::now();
+        self.graph_history
+            .retain(|x| now.saturating_duration_since(x.time) < Duration::from_secs(60));
+    }
+
+    fn columns(&self) -> Columns {
+        let gpus = self.graph_snapshot.as_ref().map(|x| x.gpus.as_slice());
+        let gpus = gpus.unwrap_or_default();
+        Columns {
+            gpu: gpus.iter().any(|x| x.usage.is_some()),
+            vram: gpus
+                .iter()
+                .any(|x| x.vram_used.is_some() && x.vram_total.is_some()),
+        }
+    }
+
     fn settings(&self) -> Element<'_, Message> {
         let app_theme_selected = match self.config.app_theme {
             AppTheme::Dark => 1,
@@ -554,6 +639,10 @@ impl App {
             theme::Button::Standard
         };
         row = row.push(element);
+        if tablet_mode() {
+            // The button is higher than its text
+            row = row.height(Length::Fill);
+        }
         let button = widget::button::custom(row)
             .class(class)
             .on_press(message)
@@ -562,7 +651,10 @@ impl App {
         if large {
             button.height(50).padding([space_xxxs, space_s]).into()
         } else {
-            button.height(29).padding([space_xxxs, space_xxs]).into()
+            button
+                .height(touch_size(29.0, TOUCH_TARGET))
+                .padding([space_xxxs, space_xxs])
+                .into()
         }
     }
 
@@ -576,7 +668,7 @@ impl App {
     ) -> Element<'a, Message> {
         let cosmic_theme::Spacing { space_xxs, .. } = theme::active().cosmic().spacing;
 
-        let categories = ProcessCategory::for_top_processes(sort_category);
+        let categories = ProcessCategory::for_top_processes(sort_category, self.columns());
         let mut column = widget::column::with_capacity(count + 2);
         column = column.push(table_header(
             &categories,
@@ -617,6 +709,7 @@ impl App {
             } else {
                 fl!("see-all-processes")
             })
+            .height(button_height())
             .trailing_icon(widget::icon::from_name("go-next-symbolic"))
             .on_press(Message::SeeAllProcesses(
                 show_apps,
@@ -638,6 +731,14 @@ impl App {
             ..
         } = theme::active().cosmic().spacing;
 
+        // The first sample has nothing to compare with
+        let rate = |text: String| {
+            if graph_item.rates {
+                text
+            } else {
+                "–".to_string()
+            }
+        };
         let card = |graph_kind,
                     name,
                     caption,
@@ -652,7 +753,7 @@ impl App {
                     widget::text::caption(caption)
                         .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
                 ))
-                .push(widget::container(data).height(CARD_DATA_HEIGHT));
+                .push(widget::container(data).height(card_data_height()));
 
             if let Some(sort_category) = process_category {
                 // The compare function is backwards, so this uses min_by
@@ -747,16 +848,19 @@ impl App {
                 }
             }
 
-            column = column.push(
-                widget::button::text(fl!("details"))
-                    .trailing_icon(widget::icon::from_name("go-next-symbolic"))
-                    .on_press(message),
-            );
+            if !matches!(message, Message::None) {
+                column = column.push(
+                    widget::button::text(fl!("details"))
+                        .height(button_height())
+                        .trailing_icon(widget::icon::from_name("go-next-symbolic"))
+                        .on_press(message),
+                );
+            }
 
             widget::container(
                 widget::row!(
                     canvas(Graph::new(graph_kind, &self.graph_history).border())
-                        .height(SMALL_GRAPH_HEIGHT)
+                        .height(small_graph_height())
                         .width(Length::Fill),
                     column.width(Length::Fill)
                 )
@@ -772,17 +876,13 @@ impl App {
         items.push(card(
             GraphKind::Cpu(self.cpu_graph),
             fl!("cpu"),
-            graph_item
-                .cpus
-                .first()
-                .map(|x| x.brand.clone())
-                .unwrap_or_default(),
+            info::cpu_model(graph_item.cpus.iter().map(|x| x.brand.as_str())),
             {
                 let mut column = widget::column::with_capacity(2).spacing(space_xxxs);
                 {
                     let mut row = widget::row::with_capacity(2).spacing(space_xxxs);
                     row = row.push(self.tag(
-                        widget::text::body(format!("{:.1}%", graph_item.total_cpu_usage())),
+                        widget::text::body(rate(format!("{:.1}%", graph_item.total_cpu_usage()))),
                         Message::CpuGraph(ProcGraphKind::Utilization),
                         false,
                     ));
@@ -839,16 +939,16 @@ impl App {
             fl!("disk"),
             String::new(),
             widget::column!(
-                widget::text::body(format!(
+                widget::text::body(rate(format!(
                     "{}/s {}",
                     humansize::format_size(disk_io.0 as u64, humansize::DECIMAL),
-                    fl!("read"),
-                )),
-                widget::text::body(format!(
+                    fl!("read")
+                ))),
+                widget::text::body(rate(format!(
                     "{}/s {}",
                     humansize::format_size((disk_io.1) as u64, humansize::DECIMAL),
-                    fl!("write"),
-                ))
+                    fl!("write")
+                )))
             )
             .spacing(space_xxxs)
             .into(),
@@ -862,20 +962,44 @@ impl App {
             fl!("network"),
             String::new(),
             widget::column!(
-                widget::text::body(format!(
+                widget::text::body(rate(format!(
                     "{}/s rx",
-                    humansize::format_size(network_io.0 as u64, humansize::DECIMAL),
-                )),
-                widget::text::body(format!(
+                    humansize::format_size(network_io.0 as u64, humansize::DECIMAL)
+                ))),
+                widget::text::body(rate(format!(
                     "{}/s tx",
-                    humansize::format_size((network_io.1) as u64, humansize::DECIMAL),
-                ))
+                    humansize::format_size((network_io.1) as u64, humansize::DECIMAL)
+                )))
             )
             .spacing(space_xxxs)
             .into(),
             None,
             Message::NavPage(NavPage::Network),
         ));
+
+        if let Some(battery) = &graph_item.battery {
+            let mut data = widget::column::with_capacity(3)
+                .spacing(space_xxxs)
+                .push(widget::text::body(format!("{:.0}%", battery.level)));
+            if let Some(power) = battery.power {
+                data = data.push(widget::text::body(if battery.charging {
+                    fl!("battery-in", watts = format!("{power:.1}"))
+                } else {
+                    fl!("battery-out", watts = format!("{power:.1}"))
+                }));
+            }
+            if let Some(temp) = battery.temp {
+                data = data.push(widget::text::body(format!("{temp:.1}°C")));
+            }
+            items.push(card(
+                GraphKind::Battery,
+                fl!("battery"),
+                fl!("battery-graph"),
+                data.into(),
+                None,
+                Message::None,
+            ));
+        }
 
         for (gpu_i, gpu) in graph_item.gpus.iter().enumerate() {
             if let Some(usage) = gpu.usage {
@@ -972,7 +1096,7 @@ impl App {
             }
         }
 
-        let card_height = space_s as f32 + SMALL_GRAPH_HEIGHT + space_s as f32;
+        let card_height = space_s as f32 + small_graph_height() + space_s as f32;
         let min_width = 440.0;
         let content_width = size.width - (space_xl * 2) as f32;
         enum DashboardLayout {
@@ -1034,10 +1158,10 @@ impl App {
                     (space_s
                     + 30 /* title 4 */
                     + space_s
-                    + 24 /* header */ + 1 /* divider */
-                    + ((40 + 1) * list_count) /* items */
+                    + touch_size(24.0, 48.0) as u16 /* header */ + 1 /* divider */
+                    + ((row_height() as u16 + 1) * list_count) /* items */
                     + space_s
-                    + 32 /* button */
+                    + touch_size(32.0, 44.0) as u16 /* button */
                     + space_s) as f32
                 };
                 let (mut next_app_count, next_proc_count) = if app_count < proc_count {
@@ -1131,547 +1255,8 @@ impl App {
     }
 }
 
-/// Implement [`Application`] to integrate with COSMIC.
-impl Application for App {
-    /// Default async executor to use with the app.
-    type Executor = executor::Default;
-
-    /// Argument received
-    type Flags = Flags;
-
-    /// Message type specific to our [`App`].
-    type Message = Message;
-
-    /// The unique application ID to supply to the window manager.
-    const APP_ID: &'static str = "com.system76.CosmicMonitor";
-
-    fn core(&self) -> &Core {
-        &self.core
-    }
-
-    fn core_mut(&mut self) -> &mut Core {
-        &mut self.core
-    }
-
-    /// Creates the application, and optionally emits command on initialize.
-    fn init(mut core: Core, flags: Self::Flags) -> (Self, Task<Self::Message>) {
-        core.window.context_is_overlay = false;
-        core.nav_bar_set_toggled(false);
-
-        let app_themes = vec![fl!("match-desktop"), fl!("dark"), fl!("light")];
-
-        let about = About::default()
-            .name(fl!("app-name"))
-            .icon(widget::icon::from_name(Self::APP_ID))
-            .version(env!("CARGO_PKG_VERSION"))
-            .author("System76")
-            .comments(fl!("comment"))
-            .license("GPL-3.0-only")
-            .license_url("https://spdx.org/licenses/GPL-3.0-only")
-            .developers([("System76", "info@system76.com")])
-            .links([
-                (
-                    fl!("repository"),
-                    "https://github.com/pop-os/cosmic-monitor",
-                ),
-                (
-                    fl!("support"),
-                    "https://github.com/pop-os/cosmic-monitor/issues",
-                ),
-            ]);
-
-        let mut nav_model = nav_bar::Model::builder();
-        for &page in NavPage::all() {
-            nav_model = nav_model.insert(|mut b| {
-                if matches!(page, NavPage::Dashboard) {
-                    b = b.activate();
-                }
-                b.text(page.title())
-                    .data::<NavPage>(page)
-                    .data::<widget::Id>(widget::Id::unique())
-            });
-        }
-
-        let mut app = Self {
-            about,
-            app_themes,
-            apps: Vec::new(),
-            config: flags.config,
-            config_handler: flags.config_handler,
-            context_page: ContextPage::Settings,
-            core,
-            cpu_graph: ProcGraphKind::default(),
-            dialog_opt: None,
-            gpu_graphs: HashMap::new(),
-            gpu_id_opt: None,
-            gpu_names: Vec::new(),
-            graph_history: VecDeque::new(),
-            graph_snapshot: None,
-            key_binds: HashMap::new(),
-            nav_model: nav_model.build(),
-            processes: Vec::new(),
-            process_content: iced::widget::list::Content::new(),
-            app_search: (String::new(), None),
-            process_search: (String::new(), None),
-            process_sort: (ProcessCategory::default(), false),
-            scroll_header_id: widget::Id::unique(),
-            scroll_table_id: widget::Id::unique(),
-            selected: None,
-            size: None,
-        };
-
-        let command = Task::batch([
-            app.update_config(),
-            app.set_window_title(fl!("app-name"), window::Id::RESERVED),
-        ]);
-        (app, command)
-    }
-
-    fn nav_model(&self) -> Option<&nav_bar::Model> {
-        Some(&self.nav_model)
-    }
-
-    //TODO: currently the first escape unfocuses, and the second calls this function
-    fn on_escape(&mut self) -> Task<Message> {
-        if self.dialog_opt.take().is_some() {
-            return Task::none();
-        }
-        if self.core.window.show_context {
-            return self.update(Message::ToggleContextPage(self.context_page));
-        }
-        if self.selected.take().is_some() {
-            return Task::none();
-        }
-        if matches!(self.nav_model.active_data::<NavPage>(), Some(NavPage::Applications)) {
-            if !self.app_search.0.is_empty() || self.app_search.1.is_some() {
-                return self.update(Message::AppSearch(String::new()));
-            }
-        } else if !self.process_search.0.is_empty() || self.process_search.1.is_some() {
-            return self.update(Message::ProcessSearch(String::new()));
-        }
-        Task::none()
-    }
-
-    fn on_nav_select(&mut self, id: nav_bar::Id) -> Task<Self::Message> {
-        self.nav_model.activate(id);
-        self.selected = None;
-        self.update_snapshot();
-        Task::none()
-    }
-
-    /// Handle application events here.
-    fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
-        // Helper for updating config values efficiently
-        macro_rules! config_set {
-            ($name: ident, $value: expr) => {
-                match &self.config_handler {
-                    Some(config_handler) => {
-                        if let Err(err) =
-                            paste::paste! { self.config.[<set_ $name>](config_handler, $value) }
-                        {
-                            log::warn!("failed to save config {:?}: {}", stringify!($name), err);
-                        }
-                    }
-                    None => {
-                        self.config.$name = $value;
-                        log::warn!(
-                            "failed to save config {:?}: no config handler",
-                            stringify!($name)
-                        );
-                    }
-                }
-            };
-        }
-        match message {
-            Message::None => {}
-            Message::AppTheme(app_theme) => {
-                config_set!(app_theme, app_theme);
-                return self.update_config();
-            }
-            Message::Config(config) => {
-                if *config != self.config {
-                    self.config = *config;
-                    return self.update_config();
-                }
-            }
-            Message::CpuGraph(cpu_graph) => {
-                self.cpu_graph = cpu_graph;
-            }
-            Message::DialogCancel => {
-                self.dialog_opt = None;
-            }
-            Message::DialogConfirm => {
-                if let Some(dialog_kind) = self.dialog_opt.take() {
-                    match dialog_kind {
-                        DialogKind::AppQuit {
-                            processes, force, ..
-                        } => {
-                            //TODO: show errors?
-                            #[cfg(unix)]
-                            {
-                                for process in processes {
-                                    let Some(pid) = process.pid else { continue };
-                                    if let Ok(pid_c) = pid.as_u32().try_into() {
-                                        let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
-                                        unsafe {
-                                            libc::kill(pid_c, sig);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        DialogKind::ProcessQuit { pid, force, .. } => {
-                            //TODO: show errors?
-                            #[cfg(unix)]
-                            {
-                                if let Ok(pid_c) = pid.as_u32().try_into() {
-                                    let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
-                                    unsafe {
-                                        libc::kill(pid_c, sig);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Message::DialogOpen(dialog_kind) => {
-                self.dialog_opt = Some(dialog_kind);
-            }
-            Message::GpuGraph(gpu_id, gpu_graph) => {
-                self.gpu_graphs.insert(gpu_id, gpu_graph);
-            }
-            Message::GpuSelect(gpu_i) => {
-                self.gpu_id_opt = None;
-                if let Some(graph_item) = &self.graph_snapshot {
-                    if let Some(gpu) = graph_item.gpus.get(gpu_i) {
-                        self.gpu_id_opt = Some(gpu.id);
-                    }
-                }
-                return self.update(Message::NavPage(NavPage::Gpu));
-            }
-            Message::Graph(graph_item) => {
-                self.graph_history.push_back(graph_item);
-                let now = Instant::now();
-                self.graph_history
-                    .retain(|x| now.saturating_duration_since(x.time) < Duration::from_secs(60));
-            }
-            Message::LaunchUrl(url) => {
-                if let Err(err) = open::that_detached(&url) {
-                    log::warn!("failed to open {:?}: {}", url, err);
-                }
-            }
-            Message::NavPage(nav_page) => {
-                let mut id_opt = None;
-                for id in self.nav_model.iter() {
-                    if self.nav_model.data::<NavPage>(id) == Some(&nav_page) {
-                        id_opt = Some(id);
-                        break;
-                    }
-                }
-                if let Some(id) = id_opt {
-                    self.nav_model.activate(id);
-                    self.selected = None;
-                    self.update_snapshot();
-                }
-            }
-            Message::AppSearch(search) => {
-                let regex_opt = if !search.is_empty() {
-                    RegexBuilder::new(&regex::escape(&search))
-                        .case_insensitive(true)
-                        .build()
-                        .ok()
-                } else {
-                    None
-                };
-                self.app_search = (search, regex_opt);
-                self.update_snapshot();
-            }
-            Message::ProcessSearch(search) => {
-                let regex_opt = if !search.is_empty() {
-                    RegexBuilder::new(&regex::escape(&search))
-                        .case_insensitive(true)
-                        .build()
-                        .ok()
-                } else {
-                    None
-                };
-                self.process_search = (search, regex_opt);
-                self.update_snapshot();
-            }
-            Message::ProcessSort(category) => {
-                if self.process_sort.0 == category {
-                    self.process_sort.1 = !self.process_sort.1
-                } else {
-                    self.process_sort.0 = category;
-                    self.process_sort.1 = false;
-                }
-                self.update_snapshot();
-            }
-            Message::ScrollHeader(scroll) => {
-                // Sync header horizontal scroll to table
-                return scroll_to(
-                    self.scroll_table_id.clone(),
-                    AbsoluteOffset {
-                        x: Some(scroll.absolute_offset().x),
-                        y: None,
-                    },
-                );
-            }
-            Message::ScrollTable(scroll) => {
-                // Sync table horizontal scroll to header
-                return scroll_to(
-                    self.scroll_header_id.clone(),
-                    AbsoluteOffset {
-                        x: Some(scroll.absolute_offset().x),
-                        y: None,
-                    },
-                );
-            }
-            Message::SeeAllProcesses(show_apps, category, direction) => {
-                self.process_sort = (category, direction);
-                self.update_snapshot();
-                return self.update(Message::NavPage(if show_apps {
-                    NavPage::Applications
-                } else {
-                    NavPage::Processes
-                }));
-            }
-            Message::Select(selected) => {
-                self.selected = selected;
-                //TODO: reset that item in Contents?
-            }
-            Message::Size(window_id, size) => {
-                if self.core.main_window_id() == Some(window_id) {
-                    self.size = Some(size);
-                }
-            }
-            Message::Snapshot(graph_item, apps, processes) => {
-                self.graph_snapshot = Some(graph_item);
-                self.apps = apps;
-                self.processes = processes;
-                self.update_snapshot();
-            }
-            Message::Surface(a) => {
-                return cosmic::task::message(cosmic::Action::Surface(a));
-            }
-            Message::SystemThemeChange => {
-                return self.update_config();
-            }
-            Message::ToggleContextPage(context_page) => {
-                if self.context_page == context_page {
-                    self.core.window.show_context = !self.core.window.show_context;
-                } else {
-                    self.context_page = context_page;
-                    self.core.window.show_context = true;
-                }
-            }
-        }
-
-        Task::none()
-    }
-
-    fn context_drawer(&self) -> Option<context_drawer::ContextDrawer<'_, Message>> {
-        if !self.core.window.show_context {
-            return None;
-        }
-
-        Some(match self.context_page {
-            ContextPage::About => context_drawer::about(
-                &self.about,
-                |s| Message::LaunchUrl(s.to_string()),
-                Message::ToggleContextPage(ContextPage::About),
-            ),
-            ContextPage::Settings => context_drawer::context_drawer(
-                self.settings(),
-                Message::ToggleContextPage(ContextPage::Settings),
-            )
-            .title(fl!("settings")),
-        })
-    }
-
-    fn dialog(&self) -> Option<Element<'_, Self::Message>> {
-        let element: Element<_> = match self.dialog_opt.as_ref()? {
-            DialogKind::AppQuit {
-                name,
-                processes,
-                force,
-                ..
-            } => {
-                let sort_category = ProcessCategory::Name;
-                let categories = [
-                    ProcessCategory::App,
-                    ProcessCategory::Name,
-                    ProcessCategory::PID,
-                ];
-                let mut table_content = widget::column::with_capacity(processes.len() * 2);
-                for process in processes.iter() {
-                    table_content = table_content
-                        .push(widget::divider::horizontal::default())
-                        .push(table_row(process, &categories, &None));
-                }
-                widget::dialog()
-                    .title(if *force {
-                        fl!("force-quit-app-title", name = name)
-                    } else {
-                        fl!("quit-app-title", name = name)
-                    })
-                    .body(if *force {
-                        fl!("force-quit-app-body")
-                    } else {
-                        fl!("quit-app-body")
-                    })
-                    .control(widget::column!(
-                        table_header(&categories, sort_category, false, false),
-                        widget::scrollable(table_content).height({
-                            let max_size = self
-                                .size
-                                .map_or(480.0, |size| (size.height - 300.0).min(480.0));
-                            let scrollable_height = processes.len() as f32 * 40.0;
-                            if scrollable_height > max_size {
-                                Length::Fixed(max_size)
-                            } else {
-                                Length::Shrink
-                            }
-                        })
-                    ))
-                    .primary_action(
-                        widget::button::destructive(if *force {
-                            fl!("force-quit")
-                        } else {
-                            fl!("quit")
-                        })
-                        .on_press(Message::DialogConfirm),
-                    )
-                    .secondary_action(
-                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
-                    )
-                    .into()
-            }
-            DialogKind::ProcessQuit { name, force, .. } => widget::dialog()
-                .title(if *force {
-                    fl!("force-quit-title")
-                } else {
-                    fl!("quit-title")
-                })
-                .body(if *force {
-                    fl!("force-quit-body", name = name)
-                } else {
-                    fl!("quit-body", name = name)
-                })
-                .primary_action(
-                    widget::button::destructive(if *force {
-                        fl!("force-quit")
-                    } else {
-                        fl!("quit")
-                    })
-                    .on_press(Message::DialogConfirm),
-                )
-                .secondary_action(
-                    widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
-                )
-                .into(),
-        };
-        Some(element)
-    }
-
-    fn footer(&self) -> Option<Element<'_, Self::Message>> {
-        let cosmic_theme::Spacing { space_xxs, .. } = theme::active().cosmic().spacing;
-
-        //TODO: support app selection
-        let (item, force_quit, quit) = match self.selected.as_ref()? {
-            SelectedItem::App(app_id) => {
-                let item = self
-                    .apps
-                    .iter()
-                    .find(|x| x.app.as_ref().map_or(false, |app| &app.id == app_id))?;
-                let processes: Vec<ProcessItem> = self
-                    .processes
-                    .iter()
-                    .filter_map(|x| {
-                        let app = x.app.as_ref()?;
-                        if &app.id == app_id {
-                            Some(x.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                (
-                    item,
-                    DialogKind::AppQuit {
-                        name: item.name.clone(),
-                        processes: processes.clone(),
-                        force: true,
-                    },
-                    DialogKind::AppQuit {
-                        name: item.name.clone(),
-                        processes,
-                        force: false,
-                    },
-                )
-            }
-            SelectedItem::Process(pid) => {
-                let item = self.processes.iter().find(|x| x.pid == Some(*pid))?;
-                (
-                    item,
-                    DialogKind::ProcessQuit {
-                        name: item.name.clone(),
-                        pid: *pid,
-                        force: true,
-                    },
-                    DialogKind::ProcessQuit {
-                        name: item.name.clone(),
-                        pid: *pid,
-                        force: false,
-                    },
-                )
-            }
-        };
-        let mut row = widget::row::with_capacity(5)
-            .align_y(Alignment::Center)
-            .spacing(space_xxs);
-        if let Some(icon) = item.get_icon(ProcessCategory::App) {
-            row = row.push(icon);
-        }
-        row = row
-            .push(
-                widget::container(
-                    widget::text(&item.name)
-                        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                        .shaping(Shaping::Basic),
-                )
-                .align_x(Alignment::Start)
-                .align_y(Alignment::Center)
-                .width(Length::Fill),
-            )
-            .push(
-                widget::container(
-                    widget::text(item.text(ProcessCategory::PID)).shaping(Shaping::Basic),
-                )
-                .align_x(Alignment::End)
-                .align_y(Alignment::Center)
-                .width(Length::Shrink),
-            )
-            .push(
-                widget::button::destructive(fl!("force-quit"))
-                    .on_press(Message::DialogOpen(force_quit)),
-            )
-            .push(widget::button::standard(fl!("quit")).on_press(Message::DialogOpen(quit)));
-        Some(
-            widget::container(row)
-                .padding(space_xxs)
-                .class(theme::Container::Card)
-                .into(),
-        )
-    }
-
-    fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
-        vec![menu_bar(&self.core, &self.config, &self.key_binds)]
-    }
-
-    /// Creates a view after each update.
-    fn view(&self) -> Element<'_, Self::Message> {
+impl App {
+    fn view_page(&self) -> Element<'_, Message> {
         let cosmic_theme::Spacing {
             space_xxl,
             space_xl,
@@ -1691,6 +1276,7 @@ impl Application for App {
         page_header = page_header
             .push(
                 widget::button::text(fl!("dashboard"))
+                    .height(button_height())
                     .leading_icon(widget::icon::from_name("go-previous-symbolic"))
                     .on_press(Message::NavPage(NavPage::Dashboard)),
             )
@@ -1742,11 +1328,11 @@ impl Application for App {
                     //TODO: table is too slow, this uses list to emulate table
                     let categories = match nav_page {
                         NavPage::Applications => {
-                            ProcessCategory::for_applications(self.process_sort.0)
+                            ProcessCategory::for_applications(self.process_sort.0, self.columns())
                         }
-                        _ => ProcessCategory::for_processes(self.process_sort.0),
+                        _ => ProcessCategory::for_processes(self.process_sort.0, self.columns()),
                     };
-                    let (width, direction) = if size.width < 1000.0 {
+                    let (width, direction) = if !tablet_mode() && size.width < 1000.0 {
                         (
                             1000.0,
                             Direction::Both {
@@ -2407,6 +1993,579 @@ impl Application for App {
             content.into()
         }
     }
+}
+
+/// Implement [`Application`] to integrate with COSMIC.
+impl Application for App {
+    /// Default async executor to use with the app.
+    type Executor = executor::Default;
+
+    /// Argument received
+    type Flags = Flags;
+
+    /// Message type specific to our [`App`].
+    type Message = Message;
+
+    /// The unique application ID to supply to the window manager.
+    const APP_ID: &'static str = "com.system76.CosmicMonitor";
+
+    fn core(&self) -> &Core {
+        &self.core
+    }
+
+    fn core_mut(&mut self) -> &mut Core {
+        &mut self.core
+    }
+
+    /// Creates the application, and optionally emits command on initialize.
+    fn init(mut core: Core, flags: Self::Flags) -> (Self, Task<Self::Message>) {
+        core.window.context_is_overlay = false;
+        core.nav_bar_set_toggled(false);
+
+        let app_themes = vec![fl!("match-desktop"), fl!("dark"), fl!("light")];
+
+        let about = About::default()
+            .name(fl!("app-name"))
+            .icon(widget::icon::from_name(Self::APP_ID))
+            .version(env!("CARGO_PKG_VERSION"))
+            .author("System76")
+            .comments(fl!("comment"))
+            .license("GPL-3.0-only")
+            .license_url("https://spdx.org/licenses/GPL-3.0-only")
+            .developers([("System76", "info@system76.com")])
+            .links([
+                (
+                    fl!("repository"),
+                    "https://github.com/pop-os/cosmic-monitor",
+                ),
+                (
+                    fl!("support"),
+                    "https://github.com/pop-os/cosmic-monitor/issues",
+                ),
+            ]);
+
+        let mut nav_model = nav_bar::Model::builder();
+        for &page in NavPage::all() {
+            nav_model = nav_model.insert(|mut b| {
+                if matches!(page, NavPage::Dashboard) {
+                    b = b.activate();
+                }
+                b.text(page.title())
+                    .data::<NavPage>(page)
+                    .data::<widget::Id>(widget::Id::unique())
+            });
+        }
+
+        let mut app = Self {
+            about,
+            app_themes,
+            apps: Vec::new(),
+            config: flags.config,
+            config_handler: flags.config_handler,
+            context_page: ContextPage::Settings,
+            core,
+            cpu_graph: ProcGraphKind::default(),
+            dialog_opt: None,
+            gpu_graphs: HashMap::new(),
+            gpu_id_opt: None,
+            gpu_names: Vec::new(),
+            graph_history: VecDeque::new(),
+            graph_snapshot: Some(info::first_sample()),
+            key_binds: HashMap::new(),
+            nav_model: nav_model.build(),
+            processes: Vec::new(),
+            process_content: iced::widget::list::Content::new(),
+            app_search: (String::new(), None),
+            process_search: (String::new(), None),
+            process_sort: (ProcessCategory::default(), false),
+            scroll_header_id: widget::Id::unique(),
+            scroll_table_id: widget::Id::unique(),
+            selected: None,
+            size: None,
+        };
+
+        let command = Task::batch([
+            app.update_config(),
+            app.set_window_title(fl!("app-name"), window::Id::RESERVED),
+        ]);
+        (app, command)
+    }
+
+    fn nav_model(&self) -> Option<&nav_bar::Model> {
+        Some(&self.nav_model)
+    }
+
+    //TODO: currently the first escape unfocuses, and the second calls this function
+    fn on_escape(&mut self) -> Task<Message> {
+        if self.dialog_opt.take().is_some() {
+            return Task::none();
+        }
+        if self.core.window.show_context {
+            return self.update(Message::ToggleContextPage(self.context_page));
+        }
+        if self.selected.take().is_some() {
+            return Task::none();
+        }
+        if matches!(
+            self.nav_model.active_data::<NavPage>(),
+            Some(NavPage::Applications)
+        ) {
+            if !self.app_search.0.is_empty() || self.app_search.1.is_some() {
+                return self.update(Message::AppSearch(String::new()));
+            }
+        } else if !self.process_search.0.is_empty() || self.process_search.1.is_some() {
+            return self.update(Message::ProcessSearch(String::new()));
+        }
+        Task::none()
+    }
+
+    fn on_nav_select(&mut self, id: nav_bar::Id) -> Task<Self::Message> {
+        self.nav_model.activate(id);
+        self.selected = None;
+        self.update_snapshot();
+        Task::none()
+    }
+
+    /// Handle application events here.
+    fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
+        // Helper for updating config values efficiently
+        macro_rules! config_set {
+            ($name: ident, $value: expr) => {
+                match &self.config_handler {
+                    Some(config_handler) => {
+                        if let Err(err) =
+                            paste::paste! { self.config.[<set_ $name>](config_handler, $value) }
+                        {
+                            log::warn!("failed to save config {:?}: {}", stringify!($name), err);
+                        }
+                    }
+                    None => {
+                        self.config.$name = $value;
+                        log::warn!(
+                            "failed to save config {:?}: no config handler",
+                            stringify!($name)
+                        );
+                    }
+                }
+            };
+        }
+        match message {
+            Message::None => {}
+            Message::AppTheme(app_theme) => {
+                config_set!(app_theme, app_theme);
+                return self.update_config();
+            }
+            Message::Back => {
+                if self.dialog_opt.is_some()
+                    || self.core.window.show_context
+                    || self.selected.is_some()
+                {
+                    return self.on_escape();
+                }
+                return self.update(Message::NavPage(NavPage::Dashboard));
+            }
+            Message::Config(config) => {
+                if *config != self.config {
+                    self.config = *config;
+                    return self.update_config();
+                }
+            }
+            Message::CpuGraph(cpu_graph) => {
+                self.cpu_graph = cpu_graph;
+            }
+            Message::DialogCancel => {
+                self.dialog_opt = None;
+            }
+            Message::DialogConfirm => {
+                if let Some(dialog_kind) = self.dialog_opt.take() {
+                    match dialog_kind {
+                        DialogKind::AppQuit {
+                            processes, force, ..
+                        } => {
+                            //TODO: show errors?
+                            #[cfg(unix)]
+                            {
+                                for process in processes {
+                                    let Some(pid) = process.pid else { continue };
+                                    if let Ok(pid_c) = pid.as_u32().try_into() {
+                                        let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+                                        unsafe {
+                                            libc::kill(pid_c, sig);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        DialogKind::ProcessQuit { pid, force, .. } => {
+                            //TODO: show errors?
+                            #[cfg(unix)]
+                            {
+                                if let Ok(pid_c) = pid.as_u32().try_into() {
+                                    let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+                                    unsafe {
+                                        libc::kill(pid_c, sig);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Message::DialogOpen(dialog_kind) => {
+                self.dialog_opt = Some(dialog_kind);
+            }
+            Message::GpuGraph(gpu_id, gpu_graph) => {
+                self.gpu_graphs.insert(gpu_id, gpu_graph);
+            }
+            Message::GpuSelect(gpu_i) => {
+                self.gpu_id_opt = None;
+                if let Some(graph_item) = &self.graph_snapshot {
+                    if let Some(gpu) = graph_item.gpus.get(gpu_i) {
+                        self.gpu_id_opt = Some(gpu.id);
+                    }
+                }
+                return self.update(Message::NavPage(NavPage::Gpu));
+            }
+            Message::Graph(graph_item) => {
+                // A tablet gets few samples, slow enough to read each of them
+                if tablet_mode() {
+                    self.graph_snapshot = Some(graph_item.clone());
+                }
+                self.push_history(graph_item);
+            }
+            Message::LaunchUrl(url) => {
+                if let Err(err) = open::that_detached(&url) {
+                    log::warn!("failed to open {:?}: {}", url, err);
+                }
+            }
+            Message::NavPage(nav_page) => {
+                let mut id_opt = None;
+                for id in self.nav_model.iter() {
+                    if self.nav_model.data::<NavPage>(id) == Some(&nav_page) {
+                        id_opt = Some(id);
+                        break;
+                    }
+                }
+                if let Some(id) = id_opt {
+                    self.nav_model.activate(id);
+                    self.selected = None;
+                    self.update_snapshot();
+                }
+            }
+            Message::AppSearch(search) => {
+                let regex_opt = if !search.is_empty() {
+                    RegexBuilder::new(&regex::escape(&search))
+                        .case_insensitive(true)
+                        .build()
+                        .ok()
+                } else {
+                    None
+                };
+                self.app_search = (search, regex_opt);
+                self.update_snapshot();
+            }
+            Message::ProcessSearch(search) => {
+                let regex_opt = if !search.is_empty() {
+                    RegexBuilder::new(&regex::escape(&search))
+                        .case_insensitive(true)
+                        .build()
+                        .ok()
+                } else {
+                    None
+                };
+                self.process_search = (search, regex_opt);
+                self.update_snapshot();
+            }
+            Message::ProcessSort(category) => {
+                if self.process_sort.0 == category {
+                    self.process_sort.1 = !self.process_sort.1
+                } else {
+                    self.process_sort.0 = category;
+                    self.process_sort.1 = false;
+                }
+                self.update_snapshot();
+            }
+            Message::ScrollHeader(scroll) => {
+                // Sync header horizontal scroll to table
+                return scroll_to(
+                    self.scroll_table_id.clone(),
+                    AbsoluteOffset {
+                        x: Some(scroll.absolute_offset().x),
+                        y: None,
+                    },
+                );
+            }
+            Message::ScrollTable(scroll) => {
+                // Sync table horizontal scroll to header
+                return scroll_to(
+                    self.scroll_header_id.clone(),
+                    AbsoluteOffset {
+                        x: Some(scroll.absolute_offset().x),
+                        y: None,
+                    },
+                );
+            }
+            Message::SeeAllProcesses(show_apps, category, direction) => {
+                self.process_sort = (category, direction);
+                self.update_snapshot();
+                return self.update(Message::NavPage(if show_apps {
+                    NavPage::Applications
+                } else {
+                    NavPage::Processes
+                }));
+            }
+            Message::Select(selected) => {
+                self.selected = selected;
+                //TODO: reset that item in Contents?
+            }
+            Message::Size(window_id, size) => {
+                if self.core.main_window_id() == Some(window_id) {
+                    self.size = Some(size);
+                }
+            }
+            Message::Snapshot(graph_item, lists) => {
+                self.graph_snapshot = Some(graph_item.clone());
+                self.push_history(graph_item);
+                if let Some((apps, processes)) = lists {
+                    self.apps = apps;
+                    self.processes = processes;
+                }
+                self.update_snapshot();
+            }
+            Message::Surface(a) => {
+                return cosmic::task::message(cosmic::Action::Surface(a));
+            }
+            Message::SystemThemeChange => {
+                return self.update_config();
+            }
+            Message::ToggleContextPage(context_page) => {
+                if self.context_page == context_page {
+                    self.core.window.show_context = !self.core.window.show_context;
+                } else {
+                    self.context_page = context_page;
+                    self.core.window.show_context = true;
+                }
+            }
+        }
+
+        Task::none()
+    }
+
+    fn context_drawer(&self) -> Option<context_drawer::ContextDrawer<'_, Message>> {
+        if !self.core.window.show_context {
+            return None;
+        }
+
+        Some(match self.context_page {
+            ContextPage::About => context_drawer::about(
+                &self.about,
+                |s| Message::LaunchUrl(s.to_string()),
+                Message::ToggleContextPage(ContextPage::About),
+            ),
+            ContextPage::Settings => context_drawer::context_drawer(
+                self.settings(),
+                Message::ToggleContextPage(ContextPage::Settings),
+            )
+            .title(fl!("settings")),
+        })
+    }
+
+    fn dialog(&self) -> Option<Element<'_, Self::Message>> {
+        let element: Element<_> = match self.dialog_opt.as_ref()? {
+            DialogKind::AppQuit {
+                name,
+                processes,
+                force,
+                ..
+            } => {
+                let sort_category = ProcessCategory::Name;
+                let categories = [
+                    ProcessCategory::App,
+                    ProcessCategory::Name,
+                    ProcessCategory::PID,
+                ];
+                let mut table_content = widget::column::with_capacity(processes.len() * 2);
+                for process in processes.iter() {
+                    table_content = table_content
+                        .push(widget::divider::horizontal::default())
+                        .push(table_row(process, &categories, &None));
+                }
+                widget::dialog()
+                    .title(if *force {
+                        fl!("force-quit-app-title", name = name)
+                    } else {
+                        fl!("quit-app-title", name = name)
+                    })
+                    .body(if *force {
+                        fl!("force-quit-app-body")
+                    } else {
+                        fl!("quit-app-body")
+                    })
+                    .control(widget::column!(
+                        table_header(&categories, sort_category, false, false),
+                        widget::scrollable(table_content).height({
+                            let max_size = self
+                                .size
+                                .map_or(480.0, |size| (size.height - 300.0).min(480.0));
+                            let scrollable_height = processes.len() as f32 * 40.0;
+                            if scrollable_height > max_size {
+                                Length::Fixed(max_size)
+                            } else {
+                                Length::Shrink
+                            }
+                        })
+                    ))
+                    .primary_action(
+                        widget::button::destructive(if *force {
+                            fl!("force-quit")
+                        } else {
+                            fl!("quit")
+                        })
+                        .height(button_height())
+                        .on_press(Message::DialogConfirm),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel"))
+                            .height(button_height())
+                            .on_press(Message::DialogCancel),
+                    )
+                    .into()
+            }
+            DialogKind::ProcessQuit { name, force, .. } => widget::dialog()
+                .title(if *force {
+                    fl!("force-quit-title")
+                } else {
+                    fl!("quit-title")
+                })
+                .body(if *force {
+                    fl!("force-quit-body", name = name)
+                } else {
+                    fl!("quit-body", name = name)
+                })
+                .primary_action(
+                    widget::button::destructive(if *force {
+                        fl!("force-quit")
+                    } else {
+                        fl!("quit")
+                    })
+                    .height(button_height())
+                    .on_press(Message::DialogConfirm),
+                )
+                .secondary_action(
+                    widget::button::standard(fl!("cancel"))
+                        .height(button_height())
+                        .on_press(Message::DialogCancel),
+                )
+                .into(),
+        };
+        Some(element)
+    }
+
+    fn footer(&self) -> Option<Element<'_, Self::Message>> {
+        let cosmic_theme::Spacing { space_xxs, .. } = theme::active().cosmic().spacing;
+
+        //TODO: support app selection
+        let (item, force_quit, quit) = match self.selected.as_ref()? {
+            SelectedItem::App(app_id) => {
+                let item = self
+                    .apps
+                    .iter()
+                    .find(|x| x.app.as_ref().map_or(false, |app| &app.id == app_id))?;
+                let processes: Vec<ProcessItem> = self
+                    .processes
+                    .iter()
+                    .filter_map(|x| {
+                        let app = x.app.as_ref()?;
+                        if &app.id == app_id {
+                            Some(x.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                (
+                    item,
+                    DialogKind::AppQuit {
+                        name: item.name.clone(),
+                        processes: processes.clone(),
+                        force: true,
+                    },
+                    DialogKind::AppQuit {
+                        name: item.name.clone(),
+                        processes,
+                        force: false,
+                    },
+                )
+            }
+            SelectedItem::Process(pid) => {
+                let item = self.processes.iter().find(|x| x.pid == Some(*pid))?;
+                (
+                    item,
+                    DialogKind::ProcessQuit {
+                        name: item.name.clone(),
+                        pid: *pid,
+                        force: true,
+                    },
+                    DialogKind::ProcessQuit {
+                        name: item.name.clone(),
+                        pid: *pid,
+                        force: false,
+                    },
+                )
+            }
+        };
+        let mut row = widget::row::with_capacity(5)
+            .align_y(Alignment::Center)
+            .spacing(space_xxs);
+        if let Some(icon) = item.get_icon(ProcessCategory::App) {
+            row = row.push(icon);
+        }
+        row = row
+            .push(
+                widget::container(
+                    widget::text(&item.name)
+                        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+                        .shaping(Shaping::Basic),
+                )
+                .align_x(Alignment::Start)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            )
+            .push(
+                widget::container(
+                    widget::text(item.text(ProcessCategory::PID)).shaping(Shaping::Basic),
+                )
+                .align_x(Alignment::End)
+                .align_y(Alignment::Center)
+                .width(Length::Shrink),
+            )
+            .push(
+                widget::button::destructive(fl!("force-quit"))
+                    .height(button_height())
+                    .on_press(Message::DialogOpen(force_quit)),
+            )
+            .push(
+                widget::button::standard(fl!("quit"))
+                    .height(button_height())
+                    .on_press(Message::DialogOpen(quit)),
+            );
+        Some(
+            widget::container(row)
+                .padding(space_xxs)
+                .class(theme::Container::Card)
+                .into(),
+        )
+    }
+
+    fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
+        vec![menu_bar(&self.core, &self.config, &self.key_binds)]
+    }
+
+    /// Creates a view after each update.
+    fn view(&self) -> Element<'_, Self::Message> {
+        let mark = canvas(DrawnMark).width(1.0).height(1.0);
+        iced::widget::stack![self.view_page(), mark].into()
+    }
 
     fn system_theme_update(
         &mut self,
@@ -2420,7 +2579,18 @@ impl Application for App {
         struct ConfigSubscription;
 
         Subscription::batch([
-            event::listen_with(|event, _status, window_id| match event {
+            event::listen_with(|event, status, window_id| match event {
+                // The gesture for going back sends Alt and Left
+                Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. })
+                    if status == event::Status::Ignored
+                        && match key {
+                            Key::Named(Named::ArrowLeft) => modifiers == Modifiers::ALT,
+                            Key::Named(Named::BrowserBack) => true,
+                            _ => false,
+                        } =>
+                {
+                    Some(Message::Back)
+                }
                 Event::Window(WindowEvent::Opened { position: _, size }) => {
                     Some(Message::Size(window_id, size))
                 }

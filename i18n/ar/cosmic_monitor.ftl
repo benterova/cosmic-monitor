@@ -1,4 +1,4 @@
-app-name = مرقاب نظام COSMIC
+app-name = مرقاب نظام 
 comment = مرقاب نظام لسطح مكتب COSMIC
 keywords = المراقبة;النظام;العملية;معالج;الذاكرة;الشبكة;السجل;الاستخدام;
 see-all-applications = اعرض كل التطبيقات

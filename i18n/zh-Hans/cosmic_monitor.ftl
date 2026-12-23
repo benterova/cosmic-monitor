@@ -1,4 +1,4 @@
-app-name = COSMIC 系统监测器
+app-name = 系统监测器
 applications = 应用程序
 processes = 进程
 memory = 内存
@@ -56,7 +56,7 @@ cancel = 取消
 force-quit = 强行退出
 quit = 退出
 menu-settings = 设置…
-menu-about = 关于 COSMIC 系统监测器…
+menu-about = 关于 系统监测器…
 quit-body = 您确定要终止 “{ $name }” 吗？
 quit-title = 退出进程？
 force-quit-title = 强行退出进程？

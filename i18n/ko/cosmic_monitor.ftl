@@ -1,4 +1,4 @@
-app-name = COSMIC 시스템 모니터
+app-name = 시스템 모니터
 comment = COSMIC 데스크톱을 위한 시스템 모니터
 keywords = 모니터;시스템;프로세스;CPU;메모리;네트워크;기록;사용량;
 see-all-applications = 모든 앱 보기
@@ -74,4 +74,4 @@ quit = 종료
 quit-title = 프로세스를 종료할까요?
 quit-body = "{ $name }" 프로세스를 종료하시겠습니까?
 menu-settings = 설정...
-menu-about = COSMIC 시스템 모니터 정보...
+menu-about = 시스템 모니터 정보...

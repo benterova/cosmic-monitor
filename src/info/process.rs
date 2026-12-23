@@ -59,9 +59,26 @@ pub enum ProcessCategory {
     Priority,
 }
 
+/// Which columns have something to show on this device
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Columns {
+    pub gpu: bool,
+    pub vram: bool,
+}
+
 impl ProcessCategory {
-    pub fn for_applications(sort_category: Self) -> Vec<Self> {
-        vec![
+    fn available(self, columns: Columns) -> bool {
+        match self {
+            Self::GpuUsage(..) | Self::GpuUsageTotal => columns.gpu,
+            Self::GpuVram(..) | Self::GpuVramTotal => columns.vram,
+            // Fingers need the room, and the name says enough
+            Self::User | Self::PID | Self::Priority => !cosmic::config::tablet_mode(),
+            _ => true,
+        }
+    }
+
+    pub fn for_applications(sort_category: Self, columns: Columns) -> Vec<Self> {
+        let mut categories = vec![
             Self::App,
             Self::Name,
             Self::User,
@@ -79,11 +96,13 @@ impl ProcessCategory {
             },
             // Having both disk read and write takes up too much space
             Self::DiskTotal,
-        ]
+        ];
+        categories.retain(|x| x.available(columns));
+        categories
     }
 
-    pub fn for_processes(sort_category: Self) -> Vec<Self> {
-        vec![
+    pub fn for_processes(sort_category: Self, columns: Columns) -> Vec<Self> {
+        let mut categories = vec![
             Self::App,
             Self::Name,
             Self::User,
@@ -103,11 +122,13 @@ impl ProcessCategory {
             // Having both disk read and write takes up too much space
             Self::DiskTotal,
             Self::Priority,
-        ]
+        ];
+        categories.retain(|x| x.available(columns));
+        categories
     }
 
-    pub fn for_top_processes(sort_category: Self) -> Vec<Self> {
-        vec![
+    pub fn for_top_processes(sort_category: Self, columns: Columns) -> Vec<Self> {
+        let mut categories = vec![
             Self::App,
             Self::Name,
             Self::CPU,
@@ -124,7 +145,9 @@ impl ProcessCategory {
             },
             // Having both disk read and write takes up too much space
             Self::DiskTotal,
-        ]
+        ];
+        categories.retain(|x| x.available(columns));
+        categories
     }
 
     pub fn data_align(&self) -> Alignment {
@@ -178,7 +201,9 @@ impl ItemCategory for ProcessCategory {
             Self::App => Length::Fixed(64.0),
             Self::Name => Length::Fill,
             Self::User | Self::PID | Self::Priority => Length::Fixed(96.0),
-            Self::CPU | Self::GpuUsageTotal => Length::Fixed(64.0),
+            Self::CPU | Self::GpuUsageTotal => {
+                Length::Fixed(cosmic::config::touch_size(64.0, 80.0))
+            }
             Self::GpuUsage(..) => Length::Fixed(80.0),
             Self::Memory | Self::DiskRead | Self::DiskWrite | Self::DiskTotal => {
                 Length::Fixed(96.0)
@@ -239,8 +264,8 @@ impl ProcessItem {
         let cpu_usage = ((p.cpu_usage() / (sys.cpus().len() as f32)) * 10.0) as u32;
 
         let disk_usage = p.disk_usage();
-        let disk_read = disk_usage.read_bytes / refresh.as_secs();
-        let disk_write = disk_usage.written_bytes / refresh.as_secs();
+        let disk_read = (disk_usage.read_bytes as f64 / refresh.as_secs_f64()) as u64;
+        let disk_write = (disk_usage.written_bytes as f64 / refresh.as_secs_f64()) as u64;
         let disk_total = disk_read + disk_write;
 
         let pid = p.pid();
@@ -361,20 +386,19 @@ impl ProcessItem {
         );
         self.strings.insert(
             ProcessCategory::Priority,
-            self.priority
-                .map_or("N/A".to_string(), |x| {
-                    if x < -7 {
-                        fl!("very-high")
-                    } else if x < -2 {
-                        fl!("high")
-                    } else if x < 3 {
-                        fl!("normal")
-                    } else if x < 7 {
-                        fl!("low")
-                    } else {
-                        fl!("very-low")
-                    }
-                }),
+            self.priority.map_or("N/A".to_string(), |x| {
+                if x < -7 {
+                    fl!("very-high")
+                } else if x < -2 {
+                    fl!("high")
+                } else if x < 3 {
+                    fl!("normal")
+                } else if x < 7 {
+                    fl!("low")
+                } else {
+                    fl!("very-low")
+                }
+            }),
         );
     }
 

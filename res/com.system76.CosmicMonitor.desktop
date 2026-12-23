@@ -1,6 +1,6 @@
 [Desktop Entry]
-Name=COSMIC System Monitor
-Comment=System monitor for the COSMIC desktop
+Name=System Monitor
+Comment=System monitor
 Exec=cosmic-monitor
 Terminal=false
 Type=Application

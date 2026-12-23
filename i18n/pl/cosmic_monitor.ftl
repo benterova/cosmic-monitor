@@ -1,4 +1,4 @@
-app-name = Monitor Systemu COSMIC
+app-name = Monitor Systemu 
 comment = Monitor Systemu dla środowiska COSMIC
 keywords = Monitor;Systemu;Procesy;CPU;Memory;Pamięć;Network;Sieć;Historia;Użycie;
 see-all-applications = Zobacz wszystkie aplikacje
@@ -29,7 +29,7 @@ writing = Zapis
 all-networks = Wszystkie sieci
 receiving = Odebrane
 sending = Wysłane
-menu-about = O Monitorze COSMIC…
+menu-about = O Monitorze …
 dashboard = Panel
 processes = Procesy
 details = Szczegóły

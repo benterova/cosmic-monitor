@@ -1,4 +1,4 @@
-app-name = Системний монітор COSMIC
+app-name = Системний монітор 
 comment = Системний монітор для COSMIC
 keywords = Monitor;System;Process;CPU;Memory;Network;Usage;Монітор;Система;Процес;ЦП;Пам’ять;Мережа;Історія;Використання;
 applications = Застосунки

@@ -1,4 +1,4 @@
-app-name = COSMIC sistēmas uzraugs
+app-name = sistēmas uzraugs
 comment = COSMIC darbvirsmas sistēmas uzraugs
 keywords = uzraugs;sistēma;process;procesors;atmiņa;tīkls;vēsture;lietojums;Monitor;System;Process;CPU;Memory;Network;History;Usage;
 see-all-applications = Skatīt visas lietotnes
@@ -74,4 +74,4 @@ quit = Aizvērt
 quit-title = Vai beigt procesu?
 quit-body = Vai vēlaties beigt „{ $name }”?
 menu-settings = Iestatījumi...
-menu-about = Par COSMIC uzraugu...
+menu-about = Par uzraugu...

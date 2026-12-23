@@ -1,4 +1,4 @@
-app-name = Amsefrak n unagraw COSMIC
+app-name = Amsefrak n unagraw 
 comment = Amsefrak n unagraw i tnarit COSMIC
 keywords = Amsefrak;Anagraw;Akala;CPU;Takatut;Aẓeṭṭa;Azray;Aseqdec;
 see-all-applications = Wali akk isnasen
