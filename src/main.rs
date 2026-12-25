@@ -1497,7 +1497,8 @@ impl App {
                         }
                         widget::column!(
                             widget::text::title4(fl!("overall-utilization")),
-                            row,
+                            // Three tags are wider than half a split screen
+                            row.wrap(),
                             canvas(
                                 Graph::new(GraphKind::Cpu(self.cpu_graph), &self.graph_history)
                                     .legend()
@@ -1560,43 +1561,51 @@ impl App {
                     move || {
                         widget::column!(
                             widget::text::title4(fl!("memory-usage")),
-                            widget::row!(
-                                widget::column!(
-                                    widget::text::body(fl!("capacity")),
-                                    widget::text::heading(
-                                        humansize::format_size(mem.total, humansize::BINARY)
-                                            .to_string()
-                                    )
-                                ),
-                                widget::column!(
-                                    widget::text::body(fl!("in-use")),
-                                    widget::text::heading(format!(
-                                        "{} ({:.1}%)",
-                                        humansize::format_size(mem.used, humansize::BINARY),
-                                        100.0 * (mem.used as f64) / (mem.total as f64)
-                                    ))
-                                ),
-                                widget::column!(
-                                    widget::text::body(fl!("cache")),
-                                    widget::text::heading(format!(
-                                        "{} ({:.1}%)",
-                                        humansize::format_size(mem.cache, humansize::BINARY),
-                                        100.0 * (mem.cache as f64) / (mem.total as f64)
-                                    ))
-                                ),
-                                widget::column!(
-                                    widget::text::body(fl!("total-utilization")),
-                                    widget::text::heading({
-                                        let total_used = mem.used + mem.cache;
-                                        format!(
-                                            "{} ({:.1}%)",
-                                            humansize::format_size(total_used, humansize::BINARY),
-                                            100.0 * (total_used as f64) / (mem.total as f64)
+                            widget::flex_row(
+                                [
+                                    widget::column!(
+                                        widget::text::body(fl!("capacity")),
+                                        widget::text::heading(
+                                            humansize::format_size(mem.total, humansize::BINARY)
+                                                .to_string()
                                         )
-                                    })
-                                ),
+                                    ),
+                                    widget::column!(
+                                        widget::text::body(fl!("in-use")),
+                                        widget::text::heading(format!(
+                                            "{} ({:.1}%)",
+                                            humansize::format_size(mem.used, humansize::BINARY),
+                                            100.0 * (mem.used as f64) / (mem.total as f64)
+                                        ))
+                                    ),
+                                    widget::column!(
+                                        widget::text::body(fl!("cache")),
+                                        widget::text::heading(format!(
+                                            "{} ({:.1}%)",
+                                            humansize::format_size(mem.cache, humansize::BINARY),
+                                            100.0 * (mem.cache as f64) / (mem.total as f64)
+                                        ))
+                                    ),
+                                    widget::column!(
+                                        widget::text::body(fl!("total-utilization")),
+                                        widget::text::heading({
+                                            let total_used = mem.used + mem.cache;
+                                            format!(
+                                                "{} ({:.1}%)",
+                                                humansize::format_size(
+                                                    total_used,
+                                                    humansize::BINARY
+                                                ),
+                                                100.0 * (total_used as f64) / (mem.total as f64)
+                                            )
+                                        })
+                                    ),
+                                ]
+                                .map(Element::from)
+                                .into(),
                             )
-                            .spacing(space_m),
+                            .column_spacing(space_m)
+                            .row_spacing(space_xxs),
                             canvas(Graph::new(GraphKind::Memory, &self.graph_history).legend())
                                 .height(LARGE_GRAPH_HEIGHT)
                                 .width(Length::Fill),
@@ -1610,24 +1619,29 @@ impl App {
                 column = column.push(widget::responsive(move |size| {
                     let graph = widget::column!(
                         widget::text::title4(fl!("swap-usage")),
-                        widget::row!(
-                            widget::column!(
-                                widget::text::body(fl!("capacity")),
-                                widget::text::heading(
-                                    humansize::format_size(mem.swap_total, humansize::BINARY)
-                                        .to_string()
-                                )
-                            ),
-                            widget::column!(
-                                widget::text::body(fl!("in-use")),
-                                widget::text::heading(format!(
-                                    "{} ({:.1}%)",
-                                    humansize::format_size(mem.swap_used, humansize::BINARY),
-                                    100.0 * (mem.swap_used as f64) / (mem.swap_total as f64)
-                                ))
-                            ),
+                        widget::flex_row(
+                            [
+                                widget::column!(
+                                    widget::text::body(fl!("capacity")),
+                                    widget::text::heading(
+                                        humansize::format_size(mem.swap_total, humansize::BINARY)
+                                            .to_string()
+                                    )
+                                ),
+                                widget::column!(
+                                    widget::text::body(fl!("in-use")),
+                                    widget::text::heading(format!(
+                                        "{} ({:.1}%)",
+                                        humansize::format_size(mem.swap_used, humansize::BINARY),
+                                        100.0 * (mem.swap_used as f64) / (mem.swap_total as f64)
+                                    ))
+                                ),
+                            ]
+                            .map(Element::from)
+                            .into(),
                         )
-                        .spacing(space_m),
+                        .column_spacing(space_m)
+                        .row_spacing(space_xxs),
                         canvas(Graph::new(GraphKind::Swap, &self.graph_history).legend())
                             .height(LARGE_GRAPH_HEIGHT)
                             .width(Length::Fill),
@@ -1723,7 +1737,7 @@ impl App {
                                         }
                                         widget::column!(
                                             widget::text::title4(fl!("gpu-utilization")),
-                                            row,
+                                            row.wrap(),
                                             canvas(
                                                 Graph::new(
                                                     GraphKind::Gpu(
@@ -1820,38 +1834,49 @@ impl App {
                     move || {
                         widget::column!(
                             widget::text::title4(fl!("all-disks")),
-                            widget::row!(
-                                widget::column!(
-                                    widget::text::body(fl!("capacity")),
-                                    widget::text::heading(
-                                        humansize::format_size(all_total, humansize::BINARY)
-                                            .to_string()
-                                    )
-                                ),
-                                widget::column!(
-                                    widget::text::body(fl!("in-use")),
-                                    widget::text::heading(format!(
-                                        "{} ({:.1}%)",
-                                        humansize::format_size(all_used, humansize::BINARY),
-                                        100.0 * (all_used as f64) / (all_total as f64)
-                                    ))
-                                ),
-                                widget::column!(
-                                    widget::text::body(fl!("reading")),
-                                    widget::text::heading(format!(
-                                        "{}/s",
-                                        humansize::format_size(all_io.0 as u64, humansize::DECIMAL)
-                                    ))
-                                ),
-                                widget::column!(
-                                    widget::text::body(fl!("writing")),
-                                    widget::text::heading(format!(
-                                        "{}/s",
-                                        humansize::format_size(all_io.1 as u64, humansize::DECIMAL)
-                                    ))
-                                ),
+                            widget::flex_row(
+                                [
+                                    widget::column!(
+                                        widget::text::body(fl!("capacity")),
+                                        widget::text::heading(
+                                            humansize::format_size(all_total, humansize::BINARY)
+                                                .to_string()
+                                        )
+                                    ),
+                                    widget::column!(
+                                        widget::text::body(fl!("in-use")),
+                                        widget::text::heading(format!(
+                                            "{} ({:.1}%)",
+                                            humansize::format_size(all_used, humansize::BINARY),
+                                            100.0 * (all_used as f64) / (all_total as f64)
+                                        ))
+                                    ),
+                                    widget::column!(
+                                        widget::text::body(fl!("reading")),
+                                        widget::text::heading(format!(
+                                            "{}/s",
+                                            humansize::format_size(
+                                                all_io.0 as u64,
+                                                humansize::DECIMAL
+                                            )
+                                        ))
+                                    ),
+                                    widget::column!(
+                                        widget::text::body(fl!("writing")),
+                                        widget::text::heading(format!(
+                                            "{}/s",
+                                            humansize::format_size(
+                                                all_io.1 as u64,
+                                                humansize::DECIMAL
+                                            )
+                                        ))
+                                    ),
+                                ]
+                                .map(Element::from)
+                                .into(),
                             )
-                            .spacing(space_m),
+                            .column_spacing(space_m)
+                            .row_spacing(space_xxs),
                             canvas(Graph::new(GraphKind::DiskTotal, &self.graph_history).legend())
                                 .height(LARGE_GRAPH_HEIGHT)
                                 .width(Length::Fill),
@@ -1865,56 +1890,64 @@ impl App {
                     column = column.push(
                         widget::column!(
                             widget::text::title4(&disk.name),
-                            widget::row!(
-                                widget::column!(
-                                    widget::text::body(fl!("mount-path")),
-                                    widget::text::heading(&disk.mount_path)
-                                ),
-                                widget::column!(
-                                    widget::text::body(fl!("capacity")),
-                                    widget::text::heading(
-                                        humansize::format_size(disk.total, humansize::BINARY)
-                                            .to_string()
-                                    )
-                                ),
-                                widget::column!(
-                                    widget::text::body(fl!("in-use")),
-                                    widget::text::heading(format!(
-                                        "{} ({:.1}%)",
-                                        humansize::format_size(disk.used, humansize::BINARY),
-                                        100.0 * (disk.used as f64) / (disk.total as f64)
-                                    ))
-                                ),
-                                widget::column!(
-                                    widget::text::body(fl!("reading")),
-                                    widget::text::heading(format!(
-                                        "{}/s",
-                                        humansize::format_size(
-                                            disk.read as u64,
-                                            humansize::DECIMAL
-                                        )
-                                    ))
-                                ),
-                                widget::column!(
-                                    widget::text::body(fl!("writing")),
-                                    widget::text::heading(format!(
-                                        "{}/s",
-                                        humansize::format_size(
-                                            disk.write as u64,
-                                            humansize::DECIMAL
-                                        )
-                                    ))
-                                ),
-                                if let Some(temp) = disk.temp {
+                            widget::flex_row({
+                                let mut values: Vec<Element<Message>> = [
                                     widget::column!(
-                                        widget::text::body(fl!("temperature")),
-                                        widget::text::heading(format!("{:.1}°C", temp))
-                                    )
-                                } else {
-                                    widget::column!()
+                                        widget::text::body(fl!("mount-path")),
+                                        widget::text::heading(&disk.mount_path)
+                                    ),
+                                    widget::column!(
+                                        widget::text::body(fl!("capacity")),
+                                        widget::text::heading(
+                                            humansize::format_size(disk.total, humansize::BINARY)
+                                                .to_string()
+                                        )
+                                    ),
+                                    widget::column!(
+                                        widget::text::body(fl!("in-use")),
+                                        widget::text::heading(format!(
+                                            "{} ({:.1}%)",
+                                            humansize::format_size(disk.used, humansize::BINARY),
+                                            100.0 * (disk.used as f64) / (disk.total as f64)
+                                        ))
+                                    ),
+                                    widget::column!(
+                                        widget::text::body(fl!("reading")),
+                                        widget::text::heading(format!(
+                                            "{}/s",
+                                            humansize::format_size(
+                                                disk.read as u64,
+                                                humansize::DECIMAL
+                                            )
+                                        ))
+                                    ),
+                                    widget::column!(
+                                        widget::text::body(fl!("writing")),
+                                        widget::text::heading(format!(
+                                            "{}/s",
+                                            humansize::format_size(
+                                                disk.write as u64,
+                                                humansize::DECIMAL
+                                            )
+                                        ))
+                                    ),
+                                ]
+                                .map(Element::from)
+                                .into();
+                                // An empty column would leave a gap
+                                if let Some(temp) = disk.temp {
+                                    values.push(
+                                        widget::column!(
+                                            widget::text::body(fl!("temperature")),
+                                            widget::text::heading(format!("{:.1}°C", temp))
+                                        )
+                                        .into(),
+                                    );
                                 }
-                            )
-                            .spacing(space_m),
+                                values
+                            })
+                            .column_spacing(space_m)
+                            .row_spacing(space_xxs),
                             widget::responsive(move |size| {
                                 let mut graphs = Vec::with_capacity(2);
                                 for (title, graph_kind) in [
