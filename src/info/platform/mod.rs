@@ -44,7 +44,13 @@ pub trait Platform: Send + Sync {
 
 pub struct FallbackPlatform;
 
-impl Platform for FallbackPlatform {}
+impl Platform for FallbackPlatform {
+    /// On Linux this is only used for the sample that the window waits for, and reading every sensor would
+    /// keep it waiting. The worker reads them soon after.
+    fn needs_components(&self) -> bool {
+        cfg!(not(target_os = "linux"))
+    }
+}
 
 #[allow(unreachable_code)]
 pub fn default_platform() -> Box<dyn Platform> {
@@ -56,4 +62,10 @@ pub fn default_platform() -> Box<dyn Platform> {
 
     #[allow(unreachable_code)]
     Box::new(FallbackPlatform)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn first_sample_reads_no_sensors() {
+    assert!(!FallbackPlatform.needs_components());
 }
