@@ -507,6 +507,16 @@ impl App {
             &self.process_search
         };
 
+        if self.process_content.is_empty() {
+            // At once, since every item that is pushed is laid out on its own
+            self.process_content = list
+                .iter()
+                .filter(|item| search.1.as_ref().is_none_or(|regex| item.matches(regex)))
+                .cloned()
+                .collect();
+            return;
+        }
+
         let mut i = 0;
         for item in list.iter() {
             if let Some(regex) = &search.1 {
@@ -2380,6 +2390,9 @@ impl Application for App {
                 } else {
                     self.process_sort.0 = category;
                     self.process_sort.1 = false;
+                    // A narrow table may change its columns, and the list widget keeps the layout of rows
+                    // that do not move. With new content it lays out all of them.
+                    self.process_content = iced::widget::list::Content::new();
                 }
                 self.update_snapshot();
             }
