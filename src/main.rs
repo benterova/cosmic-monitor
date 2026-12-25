@@ -26,7 +26,7 @@ use cosmic::{
         canvas,
         menu::{action::MenuAction, key_bind::KeyBind},
         nav_bar, segmented_button,
-        table::{ItemCategory, ItemInterface},
+        table::ItemInterface,
     },
 };
 use itertools::Itertools;
@@ -46,7 +46,7 @@ mod config;
 use graph::{DrawnMark, Graph, GraphKind};
 mod graph;
 
-use info::{Columns, GpuId, GpuState, GraphItem, ProcessCategory, ProcessItem};
+use info::{Columns, GpuId, GpuState, GraphItem, ProcessCategory, ProcessItem, TableSize};
 mod info;
 
 mod localize;
@@ -159,11 +159,16 @@ Options:
     );
 }
 
+fn cell_padding(size: TableSize) -> u16 {
+    if size == TableSize::Narrow { 4 } else { 8 }
+}
+
 fn table_header(
     categories: &[ProcessCategory],
     sort_category: ProcessCategory,
     sort_direction: bool,
     sortable: bool,
+    size: TableSize,
 ) -> widget::Row<'static, Message, cosmic::Theme> {
     let mut header = widget::row::with_capacity(categories.len()).align_y(Alignment::Center);
     for &category in categories {
@@ -182,13 +187,13 @@ fn table_header(
         let container = widget::container(cat_row)
             .align_x(category.data_align())
             .align_y(Alignment::Center)
-            .padding([0, 8])
+            .padding([0, cell_padding(size)])
             .height(Length::Fixed(row_height()))
-            .width(category.width());
+            .width(category.width_in(size));
         if sortable && tablet_mode() {
             header = header.push(flat_button(
                 container,
-                category.width(),
+                category.width_in(size),
                 Message::ProcessSort(category),
             ));
         } else if sortable {
@@ -205,6 +210,7 @@ fn table_row<'a>(
     item: &'a ProcessItem,
     categories: &[ProcessCategory],
     selected: &Option<SelectedItem>,
+    size: TableSize,
 ) -> Element<'a, Message> {
     let cosmic_theme::Spacing { space_xxs, .. } = theme::active().cosmic().spacing;
 
@@ -229,9 +235,9 @@ fn table_row<'a>(
             widget::container(cat_row)
                 .align_x(category.data_align())
                 .align_y(Alignment::Center)
-                .padding([0, 8])
+                .padding([0, cell_padding(size)])
                 .height(Length::Fixed(row_height()))
-                .width(category.width()),
+                .width(category.width_in(size)),
         );
     }
     let mut container = widget::container(row);
@@ -561,15 +567,22 @@ impl App {
             if size.width > MIN_GRAPH_WIDTH + space_xxl as f32 + MIN_PROCESSES_WIDTH {
                 widget::row!(
                     graph,
-                    widget::container(self.top_processes_by(false, category, false, false, 7))
-                        .width(MIN_PROCESSES_WIDTH)
+                    widget::container(self.top_processes_by(
+                        false,
+                        category,
+                        false,
+                        false,
+                        7,
+                        MIN_PROCESSES_WIDTH
+                    ))
+                    .width(MIN_PROCESSES_WIDTH)
                 )
                 .spacing(space_xxl)
                 .into()
             } else {
                 widget::column!(
                     graph,
-                    self.top_processes_by(false, category, false, false, 5)
+                    self.top_processes_by(false, category, false, false, 5, size.width)
                 )
                 .spacing(space_l)
                 .into()
@@ -665,16 +678,19 @@ impl App {
         sort_direction: bool,
         sortable: bool,
         count: usize,
+        width: f32,
     ) -> Element<'a, Message> {
         let cosmic_theme::Spacing { space_xxs, .. } = theme::active().cosmic().spacing;
 
-        let categories = ProcessCategory::for_top_processes(sort_category, self.columns());
+        let size = TableSize::for_width(width);
+        let categories = ProcessCategory::for_top_processes(sort_category, self.columns(), size);
         let mut column = widget::column::with_capacity(count + 2);
         column = column.push(table_header(
             &categories,
             sort_category,
             sort_direction,
             sortable,
+            size,
         ));
         for item in if show_apps {
             &self.apps
@@ -693,7 +709,7 @@ impl App {
             column = column.push(
                 widget::column::with_capacity(2)
                     .push(widget::divider::horizontal::default())
-                    .push(table_row(item, &categories, &self.selected)),
+                    .push(table_row(item, &categories, &self.selected, size)),
             );
         }
         column = column.push(widget::divider::horizontal::default());
@@ -1189,6 +1205,10 @@ impl App {
                 proc_count = next_proc_count;
             }
         }
+        let list_width = match layout {
+            DashboardLayout::Small => content_width,
+            DashboardLayout::Medium | DashboardLayout::Large => MIN_PROCESSES_WIDTH,
+        };
         for &(show_apps, list_count) in &[(true, app_count), (false, proc_count)] {
             list_cards.push(Element::from(
                 widget::container(
@@ -1198,6 +1218,7 @@ impl App {
                         self.process_sort.1,
                         true,
                         list_count as usize,
+                        list_width,
                     ))
                     .spacing(space_s),
                 )
@@ -1311,26 +1332,43 @@ impl App {
                         Message::ProcessSearch as fn(String) -> Message,
                     ),
                 };
+                let search = widget::search_input(fl!("search-processes"), search_value)
+                    .on_clear(clear_message)
+                    .on_input(input_message);
+                // A tablet may have less than 360 px of room
+                let search = if tablet_mode() {
+                    widget::container(search.width(Length::Fill)).max_width(360.0)
+                } else {
+                    widget::container(search.width(360.0))
+                };
                 page_header = page_header
                     .push(
-                        widget::container(
-                            widget::search_input(fl!("search-processes"), search_value)
-                                .on_clear(clear_message)
-                                .on_input(input_message)
-                                .width(360.0),
-                        )
-                        .align_x(Alignment::Center)
-                        .width(Length::Fill),
+                        widget::container(search)
+                            .align_x(Alignment::Center)
+                            .width(Length::Fill),
                     )
                     .push(widget::space().height(space_m));
 
                 let responsive = widget::responsive(move |size| {
                     //TODO: table is too slow, this uses list to emulate table
+                    // Columns are chosen by the room beside the padding
+                    let table_size = TableSize::for_width(size.width - 2.0 * space_xl as f32);
+                    let padding = if table_size == TableSize::Narrow {
+                        space_m
+                    } else {
+                        space_xl
+                    };
                     let categories = match nav_page {
-                        NavPage::Applications => {
-                            ProcessCategory::for_applications(self.process_sort.0, self.columns())
-                        }
-                        _ => ProcessCategory::for_processes(self.process_sort.0, self.columns()),
+                        NavPage::Applications => ProcessCategory::for_applications(
+                            self.process_sort.0,
+                            self.columns(),
+                            table_size,
+                        ),
+                        _ => ProcessCategory::for_processes(
+                            self.process_sort.0,
+                            self.columns(),
+                            table_size,
+                        ),
                     };
                     let (width, direction) = if !tablet_mode() && size.width < 1000.0 {
                         (
@@ -1343,11 +1381,16 @@ impl App {
                     } else {
                         (size.width, Direction::Vertical(Scrollbar::new()))
                     };
-                    let header =
-                        table_header(&categories, self.process_sort.0, self.process_sort.1, true);
+                    let header = table_header(
+                        &categories,
+                        self.process_sort.0,
+                        self.process_sort.1,
+                        true,
+                        table_size,
+                    );
                     widget::column!(
                         iced::widget::scrollable(
-                            header.padding([0, space_xl, 0, space_xl]).width(width),
+                            header.padding([0, padding, 0, padding]).width(width),
                         )
                         .direction(Direction::Horizontal(Scrollbar::hidden()))
                         .id(self.scroll_header_id.clone())
@@ -1359,11 +1402,16 @@ impl App {
                                 move |_i, item| {
                                     widget::column::with_capacity(2)
                                         .push(widget::divider::horizontal::default())
-                                        .push(table_row(item, &categories, &self.selected))
+                                        .push(table_row(
+                                            item,
+                                            &categories,
+                                            &self.selected,
+                                            table_size,
+                                        ))
                                         .into()
                                 },
                             ))
-                            .padding([0, space_xl, 0, space_xl])
+                            .padding([0, padding, 0, padding])
                             .width(width),
                         )
                         .direction(direction)
@@ -2388,7 +2436,7 @@ impl Application for App {
                 for process in processes.iter() {
                     table_content = table_content
                         .push(widget::divider::horizontal::default())
-                        .push(table_row(process, &categories, &None));
+                        .push(table_row(process, &categories, &None, TableSize::Full));
                 }
                 widget::dialog()
                     .title(if *force {
@@ -2402,7 +2450,7 @@ impl Application for App {
                         fl!("quit-app-body")
                     })
                     .control(widget::column!(
-                        table_header(&categories, sort_category, false, false),
+                        table_header(&categories, sort_category, false, false, TableSize::Full),
                         widget::scrollable(table_content).height({
                             let max_size = self
                                 .size

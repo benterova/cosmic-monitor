@@ -66,7 +66,91 @@ pub struct Columns {
     pub vram: bool,
 }
 
+/// How much room a table has. Only a tablet leaves columns out, since it cannot scroll sideways
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TableSize {
+    #[default]
+    Full,
+    /// Split screen: no graphics and disk
+    Compact,
+    /// The narrow side of a split screen: the name and two numbers
+    Narrow,
+}
+
+impl TableSize {
+    pub fn for_width(width: f32) -> Self {
+        if cosmic::config::tablet_mode() {
+            Self::for_tablet_width(width)
+        } else {
+            Self::Full
+        }
+    }
+
+    fn for_tablet_width(width: f32) -> Self {
+        if width < 450.0 {
+            Self::Narrow
+        } else if width < 700.0 {
+            Self::Compact
+        } else {
+            Self::Full
+        }
+    }
+}
+
 impl ProcessCategory {
+    /// Columns that are only shown in a narrow table when it is sorted by them
+    fn is_extra(self) -> bool {
+        matches!(
+            self,
+            Self::GpuUsage(..)
+                | Self::GpuUsageTotal
+                | Self::GpuVram(..)
+                | Self::GpuVramTotal
+                | Self::DiskRead
+                | Self::DiskWrite
+                | Self::DiskTotal
+        )
+    }
+
+    fn fit(categories: &mut Vec<Self>, sort_category: Self, size: TableSize) {
+        if size == TableSize::Full {
+            return;
+        }
+        // There is one column for both directions of the disk
+        let sort_category = match sort_category {
+            Self::DiskRead | Self::DiskWrite => Self::DiskTotal,
+            x => x,
+        };
+        let sorted_by_extra = sort_category.is_extra() && categories.contains(&sort_category);
+        categories.retain(|&x| {
+            if x == sort_category {
+                return true;
+            }
+            if x.is_extra() {
+                return false;
+            }
+            match x {
+                // The sort column takes its place
+                Self::Memory => !(size == TableSize::Narrow && sorted_by_extra),
+                Self::App | Self::Name | Self::CPU => true,
+                _ => size == TableSize::Compact,
+            }
+        });
+    }
+
+    /// Like width, but with less room for the numbers in a narrow table
+    pub fn width_in(&self, size: TableSize) -> Length {
+        if size != TableSize::Narrow {
+            return self.width();
+        }
+        match self {
+            Self::Name => Length::Fill,
+            Self::App => Length::Fixed(48.0),
+            Self::CPU => Length::Fixed(64.0),
+            _ => Length::Fixed(88.0),
+        }
+    }
+
     fn available(self, columns: Columns) -> bool {
         match self {
             Self::GpuUsage(..) | Self::GpuUsageTotal => columns.gpu,
@@ -77,7 +161,7 @@ impl ProcessCategory {
         }
     }
 
-    pub fn for_applications(sort_category: Self, columns: Columns) -> Vec<Self> {
+    pub fn for_applications(sort_category: Self, columns: Columns, size: TableSize) -> Vec<Self> {
         let mut categories = vec![
             Self::App,
             Self::Name,
@@ -98,10 +182,11 @@ impl ProcessCategory {
             Self::DiskTotal,
         ];
         categories.retain(|x| x.available(columns));
+        Self::fit(&mut categories, sort_category, size);
         categories
     }
 
-    pub fn for_processes(sort_category: Self, columns: Columns) -> Vec<Self> {
+    pub fn for_processes(sort_category: Self, columns: Columns, size: TableSize) -> Vec<Self> {
         let mut categories = vec![
             Self::App,
             Self::Name,
@@ -124,10 +209,11 @@ impl ProcessCategory {
             Self::Priority,
         ];
         categories.retain(|x| x.available(columns));
+        Self::fit(&mut categories, sort_category, size);
         categories
     }
 
-    pub fn for_top_processes(sort_category: Self, columns: Columns) -> Vec<Self> {
+    pub fn for_top_processes(sort_category: Self, columns: Columns, size: TableSize) -> Vec<Self> {
         let mut categories = vec![
             Self::App,
             Self::Name,
@@ -147,6 +233,7 @@ impl ProcessCategory {
             Self::DiskTotal,
         ];
         categories.retain(|x| x.available(columns));
+        Self::fit(&mut categories, sort_category, size);
         categories
     }
 
@@ -518,5 +605,43 @@ impl ItemInterface<ProcessCategory> for ProcessItem {
             ProcessCategory::DiskTotal => other.disk_total.cmp(&self.disk_total),
             ProcessCategory::Priority => self.priority.cmp(&other.priority),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_tables_keep_the_name_and_the_sort_column() {
+        use ProcessCategory as C;
+        let all = [
+            C::App,
+            C::Name,
+            C::CPU,
+            C::Memory,
+            C::GpuUsageTotal,
+            C::DiskTotal,
+        ];
+        let fit = |sort, width| {
+            let mut categories = all.to_vec();
+            C::fit(&mut categories, sort, TableSize::for_tablet_width(width));
+            categories
+        };
+        assert_eq!(fit(C::CPU, 800.0), all);
+        assert_eq!(fit(C::CPU, 576.0), [C::App, C::Name, C::CPU, C::Memory]);
+        assert_eq!(fit(C::CPU, 336.0), [C::App, C::Name, C::CPU, C::Memory]);
+        assert_eq!(
+            fit(C::DiskTotal, 576.0),
+            [C::App, C::Name, C::CPU, C::Memory, C::DiskTotal]
+        );
+        assert_eq!(
+            fit(C::GpuUsageTotal, 336.0),
+            [C::App, C::Name, C::CPU, C::GpuUsageTotal]
+        );
+        assert_eq!(
+            fit(C::DiskRead, 336.0),
+            [C::App, C::Name, C::CPU, C::DiskTotal]
+        );
     }
 }
