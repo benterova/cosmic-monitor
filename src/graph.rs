@@ -3,7 +3,7 @@ use cosmic::{
     iced::{Color, Point, Rectangle, Size, alignment::Vertical, core::text::Alignment, mouse},
     widget::canvas,
 };
-use std::{collections::VecDeque, time::Instant};
+use std::{cell::RefCell, collections::VecDeque, time::Instant};
 
 use super::{
     Message,
@@ -19,7 +19,7 @@ pub enum ProcGraphKind {
     Temperature,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GraphKind<'a> {
     Cpu(ProcGraphKind),
     Battery,
@@ -76,6 +76,26 @@ impl<'a> GraphKind<'a> {
     }
 }
 
+/// Everything that a picture of a graph is made from, apart from its size
+#[derive(Debug, PartialEq)]
+struct Drawing {
+    /// The kind, with the name of the disk or network that it borrows
+    kind: String,
+    /// Samples only come and go at the ends
+    history: (Option<Instant>, Option<Instant>),
+    border: bool,
+    legend: bool,
+    colors: [Color; 4],
+    radius: [f32; 4],
+}
+
+/// The last picture of a graph, so that scrolling does not build it again
+#[derive(Default)]
+pub struct GraphCache {
+    cache: canvas::Cache,
+    drawing: RefCell<Option<Drawing>>,
+}
+
 pub struct Graph<'a> {
     pub kind: GraphKind<'a>,
     pub history: &'a VecDeque<GraphItem>,
@@ -104,12 +124,28 @@ impl<'a> Graph<'a> {
     }
 }
 
+impl<'a> Graph<'a> {
+    fn drawing(&self, colors: [Color; 4], radius: [f32; 4]) -> Drawing {
+        Drawing {
+            kind: format!("{:?}", self.kind),
+            history: (
+                self.history.front().map(|x| x.time),
+                self.history.back().map(|x| x.time),
+            ),
+            border: self.border,
+            legend: self.legend,
+            colors,
+            radius,
+        }
+    }
+}
+
 impl<'a> canvas::Program<Message, Theme, Renderer> for Graph<'a> {
-    type State = ();
+    type State = GraphCache;
 
     fn draw(
         &self,
-        _state: &(),
+        state: &GraphCache,
         renderer: &Renderer,
         theme: &Theme,
         bounds: Rectangle,
@@ -167,147 +203,161 @@ impl<'a> canvas::Program<Message, Theme, Renderer> for Graph<'a> {
         let min_y = calc_y(scale_y);
         let max_y = calc_y(0.0);
 
-        //TODO: use cache
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let drawing = self.drawing(
+            [
+                accent_color,
+                bg_component_color,
+                bg_component_divider,
+                on_bg_color,
+            ],
+            bg_radius,
+        );
+        if state.drawing.borrow().as_ref() != Some(&drawing) {
+            state.cache.clear();
+            state.drawing.replace(Some(drawing));
+        }
 
-        let text = |string: &str,
-                    position: Point,
-                    align_x: Alignment,
-                    align_y: Vertical,
-                    frame: &mut canvas::Frame| {
-            if self.legend {
-                let mut text = canvas::Text::from(string);
-                text.position = position;
-                text.color = on_bg_color;
-                text.align_x = align_x;
-                text.align_y = align_y;
-                frame.fill_text(text);
+        let paint = |frame: &mut canvas::Frame| {
+            let text = |string: &str,
+                        position: Point,
+                        align_x: Alignment,
+                        align_y: Vertical,
+                        frame: &mut canvas::Frame| {
+                if self.legend {
+                    let mut text = canvas::Text::from(string);
+                    text.position = position;
+                    text.color = on_bg_color;
+                    text.align_x = align_x;
+                    text.align_y = align_y;
+                    frame.fill_text(text);
+                }
+            };
+
+            // Draw background
+            {
+                let path = canvas::Path::rounded_rectangle(
+                    Point::new(min_x, min_y),
+                    Size::new(max_x - min_x, max_y - min_y),
+                    bg_radius.into(),
+                );
+                frame.fill(&path, bg_component_color);
+                if self.border {
+                    frame.stroke(
+                        &path,
+                        canvas::Stroke::default().with_color(bg_component_divider),
+                    );
+                }
             }
-        };
 
-        // Draw background
-        {
-            let path = canvas::Path::rounded_rectangle(
-                Point::new(min_x, min_y),
-                Size::new(max_x - min_x, max_y - min_y),
-                bg_radius.into(),
+            // Draw X axis info
+            text(
+                "60 secs",
+                Point::new(calc_x(60.0), max_y),
+                Alignment::Left,
+                Vertical::Top,
+                frame,
             );
-            frame.fill(&path, bg_component_color);
-            if self.border {
+            for &(time, string) in &[
+                (50.0, "50"),
+                (40.0, "40"),
+                (30.0, "30"),
+                (20.0, "20"),
+                (10.0, "10"),
+            ] {
+                let x = calc_x(time);
+                let path = canvas::Path::line(Point::new(x, min_y), Point::new(x, max_y));
                 frame.stroke(
                     &path,
-                    canvas::Stroke::default().with_color(bg_component_divider),
+                    canvas::Stroke::default().with_color(accent_color_0_5),
+                );
+
+                text(
+                    string,
+                    Point::new(x, max_y),
+                    Alignment::Center,
+                    Vertical::Top,
+                    frame,
                 );
             }
-        }
-
-        // Draw X axis info
-        text(
-            "60 secs",
-            Point::new(calc_x(60.0), max_y),
-            Alignment::Left,
-            Vertical::Top,
-            &mut frame,
-        );
-        for &(time, string) in &[
-            (50.0, "50"),
-            (40.0, "40"),
-            (30.0, "30"),
-            (20.0, "20"),
-            (10.0, "10"),
-        ] {
-            let x = calc_x(time);
-            let path = canvas::Path::line(Point::new(x, min_y), Point::new(x, max_y));
-            frame.stroke(
-                &path,
-                canvas::Stroke::default().with_color(accent_color_0_5),
-            );
-
             text(
-                string,
-                Point::new(x, max_y),
-                Alignment::Center,
+                "0",
+                Point::new(calc_x(0.0), max_y),
+                Alignment::Right,
                 Vertical::Top,
-                &mut frame,
-            );
-        }
-        text(
-            "0",
-            Point::new(calc_x(0.0), max_y),
-            Alignment::Right,
-            Vertical::Top,
-            &mut frame,
-        );
-
-        // Draw Y axis info
-        text(
-            &self.kind.label(0.0),
-            Point::new(max_x, calc_y(0.0)),
-            Alignment::Left,
-            Vertical::Bottom,
-            &mut frame,
-        );
-        for &value in &[scale_y * 0.2, scale_y * 0.4, scale_y * 0.6, scale_y * 0.8] {
-            let y = calc_y(value);
-            let path = canvas::Path::line(Point::new(min_x, y), Point::new(max_x, y));
-            frame.stroke(
-                &path,
-                canvas::Stroke::default().with_color(accent_color_0_5),
+                frame,
             );
 
+            // Draw Y axis info
             text(
-                &self.kind.label(value),
-                Point::new(max_x, y),
+                &self.kind.label(0.0),
+                Point::new(max_x, calc_y(0.0)),
                 Alignment::Left,
-                Vertical::Center,
-                &mut frame,
+                Vertical::Bottom,
+                frame,
             );
-        }
-        text(
-            &self.kind.label(scale_y),
-            Point::new(max_x, calc_y(scale_y)),
-            Alignment::Left,
-            Vertical::Top,
-            &mut frame,
-        );
+            for &value in &[scale_y * 0.2, scale_y * 0.4, scale_y * 0.6, scale_y * 0.8] {
+                let y = calc_y(value);
+                let path = canvas::Path::line(Point::new(min_x, y), Point::new(max_x, y));
+                frame.stroke(
+                    &path,
+                    canvas::Stroke::default().with_color(accent_color_0_5),
+                );
 
-        // Draw values
-        let start = self
-            .history
-            .front()
-            .map(|x| x.time)
-            .unwrap_or_else(|| Instant::now());
-        let end = self
-            .history
-            .back()
-            .map(|x| x.time)
-            .unwrap_or_else(|| Instant::now());
-        let mut area = canvas::path::Builder::new();
-        let mut line = canvas::path::Builder::new();
-        area.move_to(Point::new(
-            calc_x(end.saturating_duration_since(start).as_secs_f32()),
-            calc_y(0.0),
-        ));
-        for (i, graph_item) in self.history.iter().enumerate() {
-            let x = calc_x(end.saturating_duration_since(graph_item.time).as_secs_f32());
-            let y = calc_y(graph_item.value(self.kind));
-            let point = Point::new(x, y);
-            area.line_to(point);
-            if i == 0 {
-                line.move_to(point)
-            } else {
-                line.line_to(point);
+                text(
+                    &self.kind.label(value),
+                    Point::new(max_x, y),
+                    Alignment::Left,
+                    Vertical::Center,
+                    frame,
+                );
             }
-        }
-        area.line_to(Point::new(calc_x(0.0), calc_y(0.0)));
-        area.close();
-        frame.fill(&area.build(), accent_color_0_5);
-        frame.stroke(
-            &line.build(),
-            canvas::Stroke::default().with_color(accent_color),
-        );
+            text(
+                &self.kind.label(scale_y),
+                Point::new(max_x, calc_y(scale_y)),
+                Alignment::Left,
+                Vertical::Top,
+                frame,
+            );
 
-        vec![frame.into_geometry()]
+            // Draw values
+            let start = self
+                .history
+                .front()
+                .map(|x| x.time)
+                .unwrap_or_else(|| Instant::now());
+            let end = self
+                .history
+                .back()
+                .map(|x| x.time)
+                .unwrap_or_else(|| Instant::now());
+            let mut area = canvas::path::Builder::new();
+            let mut line = canvas::path::Builder::new();
+            area.move_to(Point::new(
+                calc_x(end.saturating_duration_since(start).as_secs_f32()),
+                calc_y(0.0),
+            ));
+            for (i, graph_item) in self.history.iter().enumerate() {
+                let x = calc_x(end.saturating_duration_since(graph_item.time).as_secs_f32());
+                let y = calc_y(graph_item.value(self.kind));
+                let point = Point::new(x, y);
+                area.line_to(point);
+                if i == 0 {
+                    line.move_to(point)
+                } else {
+                    line.line_to(point);
+                }
+            }
+            area.line_to(Point::new(calc_x(0.0), calc_y(0.0)));
+            area.close();
+            frame.fill(&area.build(), accent_color_0_5);
+            frame.stroke(
+                &line.build(),
+                canvas::Stroke::default().with_color(accent_color),
+            );
+        };
+
+        // The cache also draws again when the size changes
+        vec![state.cache.draw(renderer, bounds.size(), paint)]
     }
 }
 
@@ -327,5 +377,34 @@ impl canvas::Program<Message, Theme, Renderer> for DrawnMark {
     ) -> Vec<canvas::Geometry> {
         crate::info::window_was_drawn();
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_graph_is_drawn_again_only_for_what_it_shows() {
+        let history = VecDeque::new();
+        let drawing = |graph: Graph, color| graph.drawing([color; 4], [0.0; 4]);
+        let disk = |name| {
+            drawing(
+                Graph::new(GraphKind::DiskRead(name), &history),
+                Color::BLACK,
+            )
+        };
+        assert_eq!(disk("a"), disk("a"));
+        assert_ne!(disk("a"), disk("b"));
+        let memory = |graph: Graph| drawing(graph, Color::BLACK);
+        let plain = memory(Graph::new(GraphKind::Memory, &history));
+        assert_ne!(
+            plain,
+            memory(Graph::new(GraphKind::Memory, &history).legend())
+        );
+        assert_ne!(
+            plain,
+            drawing(Graph::new(GraphKind::Memory, &history), Color::WHITE)
+        );
     }
 }
