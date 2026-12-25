@@ -4,7 +4,10 @@ use cosmic::iced::{
 };
 use std::{
     collections::HashMap,
-    sync::{Condvar, LazyLock, Mutex},
+    sync::{
+        Condvar, LazyLock, Mutex,
+        atomic::{AtomicU8, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -300,6 +303,32 @@ fn worked() -> Duration {
         .unwrap_or_default()
 }
 
+/// What the page that is open shows, to leave out work that nobody sees
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Shown {
+    /// Graphs and the busiest programs
+    Graphs,
+    /// A list of programs, with no graph that would have to move
+    List,
+    /// Nothing about programs
+    Network,
+}
+
+static SHOWN: AtomicU8 = AtomicU8::new(Shown::Graphs as u8);
+
+/// To be called when the page changes
+pub fn set_shown(shown: Shown) {
+    SHOWN.store(shown as u8, Ordering::Relaxed);
+}
+
+fn shown() -> Shown {
+    match SHOWN.load(Ordering::Relaxed) {
+        x if x == Shown::List as u8 => Shown::List,
+        x if x == Shown::Network as u8 => Shown::Network,
+        _ => Shown::Graphs,
+    }
+}
+
 /// The numbers that are cheap to get
 struct Meters {
     sys: System,
@@ -465,23 +494,58 @@ fn work(tx: &mpsc::Sender<Message>) -> Result<(), mpsc::error::SendError<Message
     programs.sample(&platform, &[]);
     thread::sleep(FIRST_INTERVAL);
     let mut next_programs = Instant::now();
+    let mut last_shown = shown();
+    // Whether the programs were left out, so that a difference with the last look would be an old average
+    let mut programs_old = false;
+    // Samples that wait for the next list, since a message of their own would only redraw the window
+    let mut waiting = Vec::new();
     loop {
         let (graph_interval, programs_interval) = intervals();
+        let shown = shown();
+        if shown != last_shown {
+            last_shown = shown;
+            // A list is never old, and nothing waits any longer
+            next_programs = Instant::now();
+        }
         let since = *DRAWN.count.lock().unwrap();
         let with_programs = Instant::now() >= next_programs;
+        if with_programs && programs_old && shown != Shown::Network {
+            programs.sample(&platform, &[]);
+            thread::sleep(FIRST_INTERVAL);
+            programs_old = false;
+        }
+        // Graphics of a chip are counted from the files of all programs, so these are read on every page
         let graph_item = meters.sample(&mut platform, with_programs);
-        if with_programs {
+        let message = if with_programs {
             next_programs = Instant::now() + programs_interval;
-            let lists = programs.sample(&platform, &graph_item.gpus);
-            tx.blocking_send(Message::Snapshot(graph_item, lists))?;
+            let lists = if shown == Shown::Network {
+                programs_old = true;
+                None
+            } else {
+                programs.sample(&platform, &graph_item.gpus)
+            };
+            Some(Message::Snapshot(
+                std::mem::take(&mut waiting),
+                graph_item,
+                lists,
+            ))
+        } else if shown == Shown::List {
+            waiting.push(graph_item);
+            None
         } else {
-            tx.blocking_send(Message::Graph(graph_item))?;
+            Some(Message::Graph(graph_item))
+        };
+        let sent = message.is_some();
+        if let Some(message) = message {
+            tx.blocking_send(message)?;
         }
         thread::sleep(graph_interval);
-        if wait_until_drawn(since) {
+        // Without a message there is nothing to draw, which would look like a hidden window
+        if sent && wait_until_drawn(since) {
             // The average of the time in which the window was hidden would only confuse
             meters.sample(&mut platform, true);
             programs.sample(&platform, &[]);
+            programs_old = false;
             thread::sleep(FIRST_INTERVAL);
             next_programs = Instant::now();
         }

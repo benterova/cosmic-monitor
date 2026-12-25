@@ -46,7 +46,7 @@ mod config;
 use graph::{DrawnMark, Graph, GraphKind};
 mod graph;
 
-use info::{Columns, GpuId, GpuState, GraphItem, ProcessCategory, ProcessItem, TableSize};
+use info::{Columns, GpuId, GpuState, GraphItem, ProcessCategory, ProcessItem, Shown, TableSize};
 mod info;
 
 mod localize;
@@ -364,7 +364,12 @@ pub enum Message {
     SeeAllProcesses(bool, ProcessCategory, bool),
     Select(Option<SelectedItem>),
     Size(window::Id, Size),
-    Snapshot(GraphItem, Option<(Vec<ProcessItem>, Vec<ProcessItem>)>),
+    /// Earlier samples for the graphs, the newest one, and all programs
+    Snapshot(
+        Vec<GraphItem>,
+        GraphItem,
+        Option<(Vec<ProcessItem>, Vec<ProcessItem>)>,
+    ),
     Surface(surface::Action<Message>),
     SystemThemeChange,
     ToggleContextPage(ContextPage),
@@ -458,11 +463,23 @@ impl App {
     }
 
     fn update_snapshot(&mut self) {
+        let nav_page = self.nav_model.active_data::<NavPage>().copied();
+        info::set_shown(match nav_page {
+            Some(NavPage::Applications | NavPage::Processes) => Shown::List,
+            Some(NavPage::Network) => Shown::Network,
+            _ => Shown::Graphs,
+        });
+
         self.gpu_names.clear();
         if let Some(graph_item) = &self.graph_snapshot {
             for gpu in graph_item.gpus.iter() {
                 self.gpu_names.push(gpu.name.clone());
             }
+        }
+
+        // Only the list pages show the sorted copy
+        if !matches!(nav_page, Some(NavPage::Applications | NavPage::Processes)) {
+            return;
         }
 
         let list = if matches!(
@@ -2371,7 +2388,10 @@ impl Application for App {
                     self.size = Some(size);
                 }
             }
-            Message::Snapshot(graph_item, lists) => {
+            Message::Snapshot(earlier, graph_item, lists) => {
+                for item in earlier {
+                    self.push_history(item);
+                }
                 self.graph_snapshot = Some(graph_item.clone());
                 self.push_history(graph_item);
                 if let Some((apps, processes)) = lists {
